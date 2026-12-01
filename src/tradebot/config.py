@@ -30,6 +30,7 @@ class RiskCfg:
     min_order_quote: float = 200_000     # skip orders smaller than this
     max_daily_loss_pct: float = 3.0      # stop opening trades for the day after this
     max_trades_per_day: int = 6
+    max_open_positions: int = 4          # correlated coins: cap how many longs run at once
     max_consecutive_losses: int = 4      # pause entries after N losses in a row
     stop_atr_mult: float = 2.0
     take_profit_r: float = 2.5           # take profit at N x initial risk (0 = off)

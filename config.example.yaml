@@ -25,6 +25,7 @@ risk:                             # self-improvement and Claude can NEVER loosen
   min_order_quote: 200000
   max_daily_loss_pct: 3
   max_trades_per_day: 6
+  max_open_positions: 4           # coins move together: cap simultaneous longs
   max_consecutive_losses: 4       # then pause until `tradebot resume`
   stop_atr_mult: 2.0
   take_profit_r: 2.5              # 0 = rely on trailing stop / strategy exit only

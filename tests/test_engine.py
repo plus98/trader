@@ -144,3 +144,28 @@ def test_walk_forward_optimizer_is_guarded(tmp_path, venue):
     else:
         assert j.active_params("BTCTMN") is None
     assert j.get("leaderboard:BTCTMN")["rows"]
+
+
+def test_candles_are_cached_until_next_bar_closes(tmp_path, venue, monkeypatch):
+    now = _fix_clock(monkeypatch, venue)
+    e = make_engine(tmp_path, venue, FakeLLM())
+    calls = []
+    orig = venue.candles
+    venue.candles = lambda *a, **k: calls.append(1) or orig(*a, **k)
+    e._closed_candles("BTCTMN", now)
+    e._closed_candles("BTCTMN", now + 60)            # same bar: served from cache
+    assert len(calls) == 1
+    e._closed_candles("BTCTMN", now + 3600 + 30)     # a new 1h bar has closed: refetch
+    assert len(calls) == 2
+
+
+def test_max_open_positions_blocks_new_entries(tmp_path, venue, monkeypatch):
+    from tradebot.models import Position
+    _fix_clock(monkeypatch, venue)
+    e = make_engine(tmp_path, venue, FakeLLM())
+    e.cfg.risk.max_open_positions = 1
+    e.cfg.portfolio.rotation = False
+    e.journal.save_position(Position("OTHERTMN", 1, 1, 0.5, None, 1, 0, "x"))
+    force_signal(e, Action.BUY)
+    e.tick()
+    assert "positions already open" in e.journal.rows("SELECT detail FROM decisions")[0]["detail"]

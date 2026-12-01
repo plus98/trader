@@ -91,6 +91,7 @@ class Engine:
         self._opt_thread: threading.Thread | None = None
         self._snaps: dict[str, dict] = {}        # latest indicator snapshot per symbol
         self._funding_books: dict[str, OrderBook] = {}
+        self._candle_cache: dict[str, tuple[float, list]] = {}  # symbol -> (fetched_at, closed bars)
         self.stop_event = threading.Event()
 
     # ================================================================ loop
@@ -211,6 +212,22 @@ class Engine:
                 self.journal.drop_position(s)
 
     # ============================================================== symbol
+    def _closed_candles(self, symbol: str, now: float) -> list:
+        """Closed candles for the lookback window, re-downloaded only when a new bar should have
+        closed (plus a safety refresh every 15 min). Keeps API load flat as symbols are added."""
+        tf_sec = TIMEFRAMES[self.cfg.timeframe]
+        cached = self._candle_cache.get(symbol)
+        if cached:
+            fetched_at, bars = cached
+            next_close = (bars[-1].ts + 2 * tf_sec) if bars else 0
+            if now < next_close + 20 and now - fetched_at < 900:
+                return bars
+        bars = closed_only(self.ex.candles(symbol, self.cfg.timeframe,
+                                           int(now - self.cfg.lookback_bars * tf_sec), int(now)),
+                           self.cfg.timeframe, now)
+        self._candle_cache[symbol] = (now, bars)
+        return bars
+
     def _active_strategy(self, symbol: str):
         name, params = learning.current_setup(self.cfg, self.journal, symbol)
         return build(name, params)
@@ -219,9 +236,7 @@ class Engine:
         now = ctx["now"]
         tf_sec = TIMEFRAMES[self.cfg.timeframe]
         m = self.data_ex.market(symbol)
-        candles = closed_only(self.ex.candles(symbol, self.cfg.timeframe,
-                                              int(now - self.cfg.lookback_bars * tf_sec), int(now)),
-                              self.cfg.timeframe, now)
+        candles = self._closed_candles(symbol, now)
         strat = self._active_strategy(symbol)
         st = {"price": book.mid, "bid": book.best_bid, "ask": book.best_ask,
               "spread_pct": round(book.spread_pct or 0, 3), "strategy": strat.describe(),
@@ -298,6 +313,9 @@ class Engine:
             block = f"spread {book.spread_pct:.2f}% > {self.cfg.risk.max_spread_pct}%"
         elif 0 < m.quote_volume_24h < self.cfg.portfolio.min_volume_24h_quote:
             block = f"24h volume {m.quote_volume_24h:,.0f} below liquidity floor"
+        elif (len(self.journal.positions()) >= self.cfg.risk.max_open_positions
+              and not self.cfg.portfolio.rotation):
+            block = f"{self.cfg.risk.max_open_positions} positions already open"
         else:
             block = self.risk.circuit_breaker(
                 equity_start_of_day=ctx["sod_equity"],
@@ -332,6 +350,11 @@ class Engine:
                                             fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
         if not size.ok:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked", size.reason)
+            return st
+        if len(self.journal.positions()) >= self.cfg.risk.max_open_positions and not any(
+                l.kind == "rotation" for l in plan.legs):
+            self.journal.decision(symbol, strat.name, "BUY", sig.reason, "blocked",
+                                  f"{self.cfg.risk.max_open_positions} positions already open")
             return st
         _, slip, filled = estimate_fill(book, Side.BUY, size.qty)
         if filled < 0.999 or slip > self.cfg.risk.max_slippage_pct:
