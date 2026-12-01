@@ -14,10 +14,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import bisect
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 from .. import learning
 from ..journal import Journal
 from ..marketdata import HEADLINE, usd_rate_series
+from .summary import Agent, summary
 
 log = logging.getLogger(__name__)
 INDEX = (Path(__file__).parent / "index.html").read_bytes()
@@ -172,26 +175,65 @@ def to_json(obj) -> bytes:
     return json.dumps(_finite(obj), default=str, allow_nan=False).encode()
 
 
-def make_handler(j: Journal, shared: Journal | None = None, max_calls: int = 6):
+APP_DIR = Path(__file__).parent / "app"          # built Persian UI (see ui/ in the repo)
+_TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
+          ".woff2": "font/woff2", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
+          ".json": "application/json"}
+
+
+def default_agents(journal: Journal, name: str = "wallex") -> list[Agent]:
+    """The agent serving this dashboard plus any other agent journal found next to it."""
+    agents = [Agent(name, name.capitalize(), journal)]
+    other = Path("data/nobitex/live/journal.db")
+    if name != "nobitex" and other.exists():
+        agents.append(Agent("nobitex", "Nobitex", Journal(other)))
+    return agents
+
+
+def make_handler(j: Journal, shared: Journal | None = None, max_calls: int = 6,
+                 agents: list[Agent] | None = None):
+    agents = agents or [Agent("wallex", "Wallex", j)]
+
     class H(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
-            if self.path in ("/", "/index.html"):
+            url = urlparse(self.path)
+            path = url.path
+            if path in ("/", "/index.html") and (APP_DIR / "index.html").exists():
+                self._file(APP_DIR / "index.html")
+            elif path in ("/", "/index.html", "/advanced"):
                 self._send(200, "text/html; charset=utf-8", INDEX)
-            elif self.path == "/api/state":
-                try:
-                    body = to_json(snapshot(j, shared, max_calls))
-                    self._send(200, "application/json", body)
-                except Exception as e:  # pragma: no cover
-                    self._send(500, "application/json", json.dumps({"error": str(e)}).encode())
+            elif path == "/api/state":
+                self._json(lambda: snapshot(j, shared, max_calls))
+            elif path == "/api/summary":
+                q = {k: v[0] for k, v in parse_qs(url.query).items()}
+                self._json(lambda: summary(agents, agent=q.get("agent", "all"), market=q.get("market", "all"),
+                                           unit=q.get("unit", "usdt"), range_=q.get("range", "7d")))
+            elif path.startswith(("/assets/", "/fonts/")) or path in ("/favicon.svg",):
+                f = (APP_DIR / path.lstrip("/")).resolve()
+                if APP_DIR.resolve() in f.parents and f.is_file():
+                    self._file(f)
+                else:
+                    self._send(404, "text/plain", b"not found")
             else:
                 self._send(404, "text/plain", b"not found")
 
-        def _send(self, code, ctype, body):
+        def _json(self, fn):
+            try:
+                self._send(200, "application/json", to_json(fn()))
+            except Exception as e:  # pragma: no cover
+                log.exception("dashboard api failed")
+                self._send(500, "application/json", json.dumps({"error": str(e)}).encode())
+
+        def _file(self, f: Path):
+            ctype = _TYPES.get(f.suffix, "application/octet-stream")
+            self._send(200, ctype, f.read_bytes(), cache=f.suffix != ".html")
+
+        def _send(self, code, ctype, body, cache=False):
             self.send_response(code)
             self.send_header("Content-Type", ctype)
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", "public, max-age=86400" if cache else "no-store")
             self.send_header("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; "
-                                                        "script-src 'self' 'unsafe-inline'")
+                                                        "script-src 'self' 'unsafe-inline'; img-src 'self' data:")
             self.end_headers()
             self.wfile.write(body)
 
@@ -202,8 +244,8 @@ def make_handler(j: Journal, shared: Journal | None = None, max_calls: int = 6):
 
 
 def serve(journal: Journal, host: str = "127.0.0.1", port: int = 8765, background: bool = True,
-          shared: Journal | None = None, max_calls: int = 6):
-    httpd = ThreadingHTTPServer((host, port), make_handler(journal, shared, max_calls))
+          shared: Journal | None = None, max_calls: int = 6, agents: list[Agent] | None = None):
+    httpd = ThreadingHTTPServer((host, port), make_handler(journal, shared, max_calls, agents))
     log.info("dashboard on http://%s:%d", host, port)
     if background:
         t = threading.Thread(target=httpd.serve_forever, daemon=True, name="dashboard")

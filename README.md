@@ -102,6 +102,17 @@ tmux kill-session -t tradebot                 # stop everything
 ```
 Logs: `data/logs/live.log`. Dashboard: http://127.0.0.1:8765 (use an SSH tunnel from elsewhere).
 
+## Dashboard (Persian)
+
+`http://127.0.0.1:8765/` is a simple right-to-left Persian page built with
+[Farsi UI](https://github.com/farsi-ui/ui) components: capital over time (switch USDT / Toman),
+a "what the agents did and its effect" feed, totals, holdings, with filters for period, agent
+(Wallex / Nobitex) and market. Data: `/api/summary`. The full technical view is at `/advanced`.
+
+The page is a small React app in `ui/`; the built files are committed in
+`src/tradebot/dashboard/app/`, so running the agent needs no Node.js. To change the UI:
+`cd ui && npm install && npm run build`.
+
 ## Research harness
 
 ```bash

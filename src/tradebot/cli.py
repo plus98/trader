@@ -148,8 +148,10 @@ def cmd_run(a):
     eng = Engine(cfg, live=live)
     if cfg.dashboard.enabled and not a.no_dashboard:
         from .dashboard.server import serve
+        from .dashboard.server import default_agents
         serve(eng.journal, cfg.dashboard.host, cfg.dashboard.port, shared=eng.shared,
-              max_calls=cfg.rates.nerkh_max_calls_per_day)
+              max_calls=cfg.rates.nerkh_max_calls_per_day,
+              agents=default_agents(eng.journal, cfg.exchange.name))
         print(f"dashboard: http://{cfg.dashboard.host}:{cfg.dashboard.port}")
     print(f"running ({'LIVE' if live else 'paper'}), journal at {cfg.data_path}. Ctrl+C to stop.")
     try:
@@ -286,8 +288,9 @@ def cmd_dashboard(a):
     from .marketdata import shared_store
     j = Journal(cfg.data_path / "journal.db")
     print(f"dashboard ({cfg.mode} journal): http://{cfg.dashboard.host}:{cfg.dashboard.port}")
+    from .dashboard.server import default_agents
     serve(j, cfg.dashboard.host, cfg.dashboard.port, background=False, shared=shared_store(cfg.data_dir),
-          max_calls=cfg.rates.nerkh_max_calls_per_day)
+          max_calls=cfg.rates.nerkh_max_calls_per_day, agents=default_agents(j, cfg.exchange.name))
 
 
 def cmd_status(a):

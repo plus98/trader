@@ -8,3 +8,5 @@ __pycache__/
 *.pyc
 *.session
 .pytest_cache/
+ui/node_modules/
+ui/tsconfig.tsbuildinfo
