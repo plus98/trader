@@ -7,13 +7,23 @@
                  login (`tradebot signals-login`). Install: `uv pip install telethon`.
 * ``bale``     - Bale (Iranian messenger) Bot API; add the bot to the channel as admin.
                  Needs BALE_BOT_TOKEN. Bot API is Telegram-compatible (getUpdates).
+* ``telegram_web`` - PUBLIC channels through Telegram's own web preview (t.me/s/<channel>).
+                 No login and no credentials; one page (~20 newest posts) per channel per poll.
+                 Only works for channels that keep the preview enabled.
+
+Every source has a ``role``: ``signals`` (trade calls -> SignalService) or ``macro`` (news and
+commentary -> MacroService).
 """
 from __future__ import annotations
 
+import hashlib
+import html
 import json
 import logging
 import os
+import re
 import time
+from datetime import datetime
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,8 +42,15 @@ class RawPost:
     text: str
 
 
+def text_hash(text: str) -> str:
+    """Hash of the words only, so a repost with different spacing/emoji counts as a duplicate."""
+    words = re.findall(r"\w+", text.lower())
+    return hashlib.sha1(" ".join(words).encode()).hexdigest()[:16]
+
+
 class SignalSource(ABC):
     kind = "base"
+    role = "signals"
 
     @abstractmethod
     def fetch(self) -> list[RawPost]:
@@ -141,7 +158,54 @@ class BaleSource(SignalSource):
         return out
 
 
-SOURCES = {c.kind: c for c in (FileSource, TelegramSource, BaleSource)}
+_POST_RE = re.compile(r'<div class="tgme_widget_message_wrap')
+_ID_RE = re.compile(r'data-post="[^"/]+/(\d+)"')
+_TIME_RE = re.compile(r'<time datetime="([^"]+)"')
+_TEXT_RE = re.compile(r'<div class="tgme_widget_message_text[^"]*"[^>]*>(.*?)</div>', re.S)
+
+
+def parse_preview(page: str, channel: str) -> list[RawPost]:
+    """Posts from a t.me/s/<channel> page. Photo-only posts (no text) are skipped."""
+    out = []
+    for chunk in _POST_RE.split(page)[1:]:
+        i, t, b = _ID_RE.search(chunk), _TIME_RE.search(chunk), _TEXT_RE.search(chunk)
+        if not (i and b):
+            continue
+        text = re.sub(r"<br\s*/?>", "\n", b.group(1))
+        text = html.unescape(re.sub(r"<[^>]+>", "", text)).strip()
+        if not text:
+            continue
+        ts = int(datetime.fromisoformat(t.group(1)).timestamp()) if t else int(time.time())
+        out.append(RawPost("telegram_web", channel, i.group(1), ts, text))
+    return out
+
+
+class TelegramWebSource(SignalSource):
+    kind = "telegram_web"
+
+    def __init__(self, channels: list[str], state_dir: Path, transport=None, **_):
+        self.channels = [c.lstrip("@") for c in channels]
+        self.state_file = state_dir / "telegram_web_last_ids.json"
+        self.http = httpx.Client(timeout=30, follow_redirects=False, transport=transport,
+                                 headers={"User-Agent": "Mozilla/5.0 (compatible; tradebot/0.1)"})
+
+    def fetch(self) -> list[RawPost]:
+        last = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
+        out = []
+        for ch in self.channels:
+            r = self.http.get(f"https://t.me/s/{ch}")
+            if r.status_code != 200:
+                log.warning("telegram_web %s: HTTP %s (preview disabled?)", ch, r.status_code)
+                continue
+            posts = [p for p in parse_preview(r.text, ch) if int(p.message_id) > int(last.get(ch, 0))]
+            if posts:
+                last[ch] = max(int(p.message_id) for p in posts)
+            out.extend(posts)
+        self.state_file.write_text(json.dumps(last))
+        return out
+
+
+SOURCES = {c.kind: c for c in (FileSource, TelegramSource, BaleSource, TelegramWebSource)}
 
 
 def build_sources(specs: list[dict], state_dir: Path) -> list[SignalSource]:
@@ -149,7 +213,12 @@ def build_sources(specs: list[dict], state_dir: Path) -> list[SignalSource]:
     for spec in specs:
         spec = dict(spec)
         kind = spec.pop("type")
+        role = spec.pop("role", "signals")
         if kind not in SOURCES:
             raise ValueError(f"unknown signal source '{kind}'. Available: {sorted(SOURCES)}")
-        out.append(SOURCES[kind](state_dir=state_dir, **spec))
+        if role not in ("signals", "macro"):
+            raise ValueError(f"source role must be 'signals' or 'macro', got '{role}'")
+        src = SOURCES[kind](state_dir=state_dir, **spec)
+        src.role = role
+        out.append(src)
     return out

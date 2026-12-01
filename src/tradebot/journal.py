@@ -42,6 +42,14 @@ CREATE TABLE IF NOT EXISTS channel_signals (
   price_at_signal REAL, eval_symbol TEXT, levels_ok INTEGER DEFAULT 0, parsed INTEGER DEFAULT 1,
   evaluated INTEGER DEFAULT 0, outcome TEXT, return_pct REAL,
   UNIQUE(source, channel, message_id));
+CREATE TABLE IF NOT EXISTS macro_posts (
+  id INTEGER PRIMARY KEY, ts INTEGER, source TEXT, channel TEXT, message_id TEXT, raw_text TEXT,
+  text_hash TEXT, parsed INTEGER DEFAULT 0, relevant INTEGER, event_type TEXT, summary TEXT,
+  UNIQUE(source, channel, message_id));
+CREATE TABLE IF NOT EXISTS macro_claims (
+  id INTEGER PRIMARY KEY, post_id INTEGER, ts INTEGER, channel TEXT, asset TEXT, direction TEXT,
+  horizon_h REAL, confidence REAL, basis TEXT, market TEXT, price_at REAL,
+  evaluated INTEGER DEFAULT 0, outcome TEXT, move_pct REAL);
 CREATE TABLE IF NOT EXISTS optimizations (
   id INTEGER PRIMARY KEY, ts INTEGER, symbol TEXT, strategy TEXT, old_params TEXT,
   new_params TEXT, old_score REAL, new_score REAL, adopted INTEGER, detail TEXT);
@@ -64,7 +72,7 @@ class Journal:
 
     def _migrate(self) -> None:
         """Add columns introduced after a journal was first created."""
-        added = {"channel_signals": [("parsed", "INTEGER DEFAULT 1")],
+        added = {"channel_signals": [("parsed", "INTEGER DEFAULT 1"), ("text_hash", "TEXT")],
                  "equity": [("account", "REAL"), ("usdt_tmn", "REAL")],
                  "decisions": [("cf_done", "INTEGER DEFAULT 0"), ("cf_r", "REAL"), ("cf_exit", "TEXT")]}
         for table, cols in added.items():

@@ -87,6 +87,12 @@ class FakeLLM:
             return {"problem_type": "none", "scope": "unclear", "lesson": "keep following the plan",
                     "tags": ["process"], "was_good_process": True}
         n = user.count("<channel_post index=")
+        item_props = props.get("items", {}).get("items", {}).get("properties", {})
+        if "claims" in item_props:   # macro news extraction
+            return {"items": [{"index": i, "relevant": True, "event_type": "fx_policy",
+                               "summary": f"border reopening {i}",
+                               "claims": [{"asset": "USDT_TMN", "direction": "down", "horizon_hours": 24,
+                                           "confidence": 0.8, "basis": "implied"}]} for i in range(n)]}
         return {"items": [{"index": i, "is_signal": True, "asset": "BTC", "quote": "TMN",
                            "direction": "long", "entry": 0, "targets": [], "stop": 0, "timeframe": "",
                            "confidence": 0.7, "summary": "buy BTC"} for i in range(n)]}

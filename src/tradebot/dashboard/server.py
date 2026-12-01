@@ -72,6 +72,21 @@ def rates_view(shared: Journal | None, max_calls: int = 6) -> dict:
             "items": [{"symbol": k, **prices[k]} for k in HEADLINE if k in prices]}
 
 
+def macro_view(j: Journal) -> dict:
+    acc = j.rows("""SELECT channel, asset, SUM(outcome='hit') hits, SUM(outcome='miss') misses,
+                    SUM(outcome='flat') flat FROM macro_claims WHERE outcome IN ('hit','miss','flat')
+                    GROUP BY channel, asset ORDER BY channel, asset""")
+    for a in acc:
+        a["reliability"] = round(((a["hits"] or 0) + 2) / ((a["hits"] or 0) + (a["misses"] or 0) + 4), 3)
+    posts = j.rows("""SELECT p.id, p.ts, p.channel, p.event_type, p.summary,
+                      GROUP_CONCAT(c.asset || ':' || c.direction, ' ') claims
+                      FROM macro_posts p LEFT JOIN macro_claims c ON c.post_id = p.id
+                      WHERE p.relevant = 1 GROUP BY p.id ORDER BY p.ts DESC LIMIT 15""")
+    stats = j.rows("""SELECT COUNT(*) n, SUM(parsed=0) pending, SUM(relevant=1) relevant
+                      FROM macro_posts""")[0]
+    return {"view": j.get("macro_view"), "posts": posts, "accuracy": acc, "stats": stats}
+
+
 def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> dict:
     eq = _downsample(j.rows("SELECT ts, equity FROM equity ORDER BY ts"))
     closed = j.rows("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 50")
@@ -98,6 +113,7 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
     return {
         "status": status,
         "account": account_view(j, shared),
+        "macro": macro_view(j),
         "rates": rates_view(shared, max_calls),
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),

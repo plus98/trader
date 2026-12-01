@@ -63,17 +63,22 @@ llm:                              # how Claude is reached
   timeout_seconds: 240
   cli_path: claude
 
-signals:                          # Iranian signal channels as "expert opinions"
+signals:                          # Telegram channels: trade calls (scored) and macro news
   enabled: false
   max_age_hours: 12
-  poll_minutes: 15                # new posts are parsed together in one batched call
-  can_originate: false            # true = a channel with a proven record may propose trades itself
+  poll_minutes: 15                # channels are checked every 15 min
+  parse_min_batch: 8              # trade-call posts are parsed in one Claude call once 8 are queued...
+  parse_max_wait_minutes: 60      # ...or the oldest has waited an hour
+  macro_min_batch: 10             # news posts: 10 per batch or 2 h, whichever comes first
+  macro_max_wait_minutes: 120
+  can_originate: false            # channels never start trades; they only inform Claude's review
   min_reliability: 0.55
   parse_model: claude-opus-5-5
   sources:
-    - {type: file, path: data/signals_inbox.jsonl}         # works now; `tradebot signals-add`
-    # - {type: telegram, channels: ["@channel_one", "@channel_two"]}   # needs telethon + login
-    # - {type: bale, channels: ["channel_username"]}                    # needs BALE_BOT_TOKEN
+    - {type: telegram_web, channels: [parvazcapital_tel], role: macro}    # macro/FX/gold news
+    - {type: telegram_web, channels: [tofan_trade], role: signals}        # 25x scalp calls; scored only
+    - {type: file, path: data/signals_inbox.jsonl}                         # `tradebot signals-add`
+    # - {type: telegram, channels: ["@hamiboursegroup"]}   # preview disabled: needs `tradebot signals-login`
 
 learning:                         # self-improvement
   enabled: true

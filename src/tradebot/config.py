@@ -83,7 +83,11 @@ class SignalsCfg:
     enabled: bool = False
     sources: list = field(default_factory=list)  # see config.example.yaml
     max_age_hours: float = 12.0
-    poll_minutes: float = 15.0           # new posts are parsed in one batched Claude call per poll
+    poll_minutes: float = 15.0           # how often channels are checked for new posts
+    parse_min_batch: int = 8             # trade-call posts: parse once this many are queued...
+    parse_max_wait_minutes: float = 60   # ...or the oldest has waited this long
+    macro_min_batch: int = 10            # news posts: same idea, less urgent
+    macro_max_wait_minutes: float = 120
     can_originate: bool = False          # may a trusted channel signal propose a trade by itself?
     min_reliability: float = 0.55        # channel hit-rate needed to originate
     parse_model: str = "claude-opus-5-5"

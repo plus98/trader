@@ -35,6 +35,7 @@ from .models import Action, OrderBook, Position, Side
 from .portfolio import estimate_fill, plan_funding, trend_score
 from .risk import RiskManager, round_down
 from .signals import SignalService, build_sources
+from .signals.macro import MacroService
 from .strategies import build
 
 log = logging.getLogger(__name__)
@@ -80,9 +81,18 @@ class Engine:
             self.journal.event("review", "no Claude backend found (no ANTHROPIC_API_KEY and no `claude` "
                                          "CLI) - entries will follow review.on_error", "warning")
         self.signals = None
+        self.macro = None
         if cfg.signals.enabled:
-            sources = build_sources(cfg.signals.sources, cfg.data_path)
-            self.signals = SignalService(self.journal, sources, self.parse_llm, self.data_ex, self.quote)
+            S = cfg.signals
+            sources = build_sources(S.sources, cfg.data_path)
+            sig = [x for x in sources if x.role == "signals"]
+            mac = [x for x in sources if x.role == "macro"]
+            if sig:
+                self.signals = SignalService(self.journal, sig, self.parse_llm, self.data_ex, self.quote,
+                                             S.parse_min_batch, S.parse_max_wait_minutes)
+            if mac:
+                self.macro = MacroService(self.journal, mac, self.parse_llm, self.data_ex,
+                                          S.macro_min_batch, S.macro_max_wait_minutes)
         self.shared = shared_store(cfg.data_dir)
         self.nerkh = (NerkhClient(self.shared, max_calls_per_day=cfg.rates.nerkh_max_calls_per_day)
                       if cfg.rates.nerkh_enabled else None)
@@ -496,6 +506,7 @@ class Engine:
                        "usdt_tmn_change_24h_pct": usdt.change_24h if usdt else None,
                        "regime": self.journal.get("regime")},
             "expert_opinions": self.signals.opinions_for(m.base, self.cfg.signals.max_age_hours) if self.signals else [],
+            "macro_view_from_news_channels": self.journal.get("macro_view") if self.macro else None,
             "lessons": [l["text"] for l in self.journal.active_lessons(self.cfg.learning.max_lessons)],
             "your_veto_calibration": learning.calibration(self.journal),
             "strategy_out_of_sample_test": oos,
@@ -594,10 +605,17 @@ class Engine:
     # ======================================================== housekeeping
     def housekeeping(self) -> None:
         L = self.cfg.learning
-        if self.signals and self._due("signals_poll", self.cfg.signals.poll_minutes * 60):
-            self.signals.poll()
-        if self.signals and self._due("signals_eval", 3600):
-            self.signals.evaluate()
+        if (self.signals or self.macro) and self._due("signals_poll", self.cfg.signals.poll_minutes * 60):
+            if self.signals:
+                self.signals.poll()
+            if self.macro:
+                self.macro.poll()
+        if (self.signals or self.macro) and self._due("signals_eval", 3600):
+            if self.signals:
+                self.signals.evaluate()
+            if self.macro:
+                self.macro.evaluate()
+                self.journal.set("macro_view", self.macro.view())
         if self._due("regime", 3600):
             self._update_regime()
         if self.nerkh and self.nerkh.enabled and self._due("nerkh_check", 300) and self.nerkh.due():

@@ -9,7 +9,7 @@
   color-scheme: light;
   --surface-0: #f6f6f4; --surface-1: #ffffff; --line: #e4e4e0; --grid: #ececea;
   --text-primary: #191919; --text-secondary: #666666; --text-tertiary: #8a8a86;
-  --series-1: #257de0; --good: #0aac23; --good-text: #006c10; --warning: #fbb315;
+  --series-1: #257de0; --series-2: #f47230; --good: #0aac23; --good-text: #006c10; --warning: #fbb315;
   --serious: #f18a59; --critical: #dc3c3d; --critical-text: #b42f30; --chip: #f0f0ec;
 }
 @media (prefers-color-scheme: dark) {
@@ -17,7 +17,7 @@
     color-scheme: dark;
     --surface-0: #111111; --surface-1: #191919; --line: #2c2c2c; --grid: #262626;
     --text-primary: #efefef; --text-secondary: #9c9c9c; --text-tertiary: #7a7a7a;
-    --series-1: #338ced; --good-text: #4fc463; --critical-text: #eb6263; --chip: #242424;
+    --series-1: #338ced; --series-2: #e76624; --good-text: #4fc463; --critical-text: #eb6263; --chip: #242424;
   }
 }
 * { box-sizing: border-box; }
@@ -154,6 +154,16 @@ details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px
     <h2>Self-improvement: lessons learned</h2>
     <p class="sub">Written by Claude after each closed trade and fed into future reviews</p>
     <div class="scroll" id="lessons"></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Macro view from news channels</h2>
+    <p class="sub" id="macrosub">Directional claims Claude extracted from Telegram news, weighted by each channel's measured accuracy</p>
+    <table id="macroview"></table>
+    <details style="margin-top:8px" open><summary>Recent market-relevant posts</summary>
+      <div class="scroll" style="max-height:260px"><table id="macroposts"></table></div></details>
+    <details style="margin-top:8px"><summary>Channel accuracy by asset</summary>
+      <table id="macroacc"></table></details>
   </section>
 
   <section class="card span-6">
@@ -355,6 +365,7 @@ function render(s) {
   tiles(s);
   accountCharts(s.account || {});
   ratesCard(s.rates);
+  macroCard(s.macro);
   symbols(st);
   table("positions", ["Symbol", { label: "Qty", num: true }, { label: "Entry", num: true }, { label: "Stop", num: true },
     { label: "Target", num: true }, "Strategy", "Opened"],
@@ -406,6 +417,35 @@ function render(s) {
   table("events", ["Time", "Kind", "Message"], s.events.map(e => [t(e.ts),
     el("span", { class: "tag" + (e.level === "error" ? " vetoed" : e.level === "warning" ? " blocked" : "") }, e.kind),
     el("span", { class: "small" }, e.message)]), "Quiet");
+}
+
+const MACRO_LABELS = { USDT_TMN: "Dollar / Tether in Toman", GOLD_IR: "Iran gold & coins", GOLD_OUNCE: "Gold ounce ($)",
+  BTC: "Bitcoin", CRYPTO: "Crypto market", OIL: "Oil", TSE: "Tehran stock index" };
+function tiltBar(t) {
+  // diverging: centre line, extends right for "up", left for "down"
+  const w = Math.min(Math.abs(t), 1) * 50;
+  const fill = el("span", { style: `position:absolute;top:0;bottom:0;${t >= 0 ? "left:50%" : `left:${50 - w}%`};width:${w}%;` +
+    `background:${t >= 0 ? "var(--series-1)" : "var(--series-2)"};border-radius:3px` });
+  const mid = el("span", { style: "position:absolute;left:50%;top:-2px;bottom:-2px;width:1px;background:var(--text-tertiary)" });
+  return el("div", { class: "bar", style: "position:relative;overflow:visible", title: nf2.format(t) }, fill, mid);
+}
+function macroCard(m) {
+  const v = (m && m.view) || {}, assets = v.assets || {}, st = (m && m.stats) || {};
+  $("macrosub").textContent = `${st.n || 0} posts read · ${st.relevant || 0} market-relevant · ${st.pending || 0} waiting for the next batch` +
+    (v.ts ? ` · view ${t(v.ts)}` : "");
+  const order = Object.keys(MACRO_LABELS).filter(k => assets[k]);
+  table("macroview", ["Asset", "Tilt (down ← → up)", "Reading", { label: "Weight", num: true }],
+    order.map(k => { const a = assets[k];
+      const why = el("details", {}, el("summary", {}, a.label), ...a.claims.map(c =>
+        el("div", { class: "small muted" }, `${c.direction} · ${c.channel} · ${c.summary || ""}`)));
+      return [MACRO_LABELS[k], tiltBar(a.tilt), why, nf2.format(a.weight)]; }),
+    "No live claims yet. News channels are read every 15 min and parsed in batches");
+  table("macroposts", ["Time", "Channel", "Summary", "Claims"], ((m && m.posts) || []).map(p =>
+    [t(p.ts), p.channel, el("span", { class: "small" }, p.summary || ""), el("span", { class: "small muted" }, p.claims || "–")]),
+    "No market-relevant posts parsed yet");
+  table("macroacc", ["Channel", "Asset", { label: "Hit / miss / flat", num: true }, "Reliability"], ((m && m.accuracy) || []).map(a =>
+    [a.channel, MACRO_LABELS[a.asset] || a.asset, `${a.hits || 0} / ${a.misses || 0} / ${a.flat || 0}`, nf0.format(a.reliability * 100) + "%"]),
+    "Claims are scored once their time horizon has passed");
 }
 
 let lastState = null;
