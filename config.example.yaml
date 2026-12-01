@@ -1,109 +1,141 @@
 # Copy to config.yaml and edit. Secrets go in .env, never here.
 #
+# Setup (evidence in README): idle cash in USDT; a CORE that holds BTC and gold only while their
+# daily close is above the 100-day average (2% band); a small SATELLITE that runs a daily
+# breakout on liquid USDT pairs with Claude reviewing each entry. Toman is swept into USDT.
+#
 # LIVE TRADING needs BOTH:   mode: live   here   AND   `tradebot run --live`
-# Start with `mode: paper` until the dashboard shows results you trust.
+# Moving an existing Toman journal: stop the agent, back up data/live, `tradebot migrate-quote`.
 mode: paper
-
 exchange:
-  name: wallex                    # pluggable: add tabdeal / a forex or TSE broker as adapters
+  name: wallex
   base_url: https://api.wallex.ir
   timeout: 15
-
-symbols: [BTCTMN, ETHTMN]         # must share one quote currency (TMN here)
-timeframe: 4h                     # 1m 5m 15m 30m 1h 4h 12h 1d (4h beat 1h after fees in backtests)
-lookback_bars: 400
-poll_seconds: 30                  # how often stops / take-profits are checked
-
-strategy:                         # starting point; self-improvement may replace it (see dashboard)
-  name: donchian_breakout         # ema_cross | rsi_reversion | donchian_breakout | macd_trend | bollinger_reversion | ensemble
-  params: {entry: 20, exit: 10, min_adx: 0}
-
-risk:                             # self-improvement and Claude can NEVER loosen these
-  risk_per_trade_pct: 1.0         # lose at most ~1% of equity if the stop is hit
-  max_position_pct: 25            # at most 25% of equity in one position
-  max_order_quote: 20000000       # HARD cap per order: 20,000,000 Toman. Raise deliberately.
-  min_order_quote: 200000
+symbols:
+- ETHUSDT
+- SOLUSDT
+- XRPUSDT
+timeframe: 1d
+lookback_bars: 150
+poll_seconds: 30
+strategy:
+  name: donchian_breakout
+  params:
+    entry: 20
+    exit: 10
+    min_adx: 0
+risk:
+  risk_per_trade_pct: 1.0
+  max_position_pct: 20
+  max_order_quote: 200
+  min_order_quote: 2
   max_daily_loss_pct: 3
   max_trades_per_day: 6
-  max_open_positions: 4           # coins move together: cap simultaneous longs
-  max_consecutive_losses: 4       # then pause until `tradebot resume`
+  max_open_positions: 4
+  max_consecutive_losses: 4
   stop_atr_mult: 2.0
-  take_profit_r: 2.5              # 0 = rely on trailing stop / strategy exit only
+  take_profit_r: 2.5
   trailing_atr_mult: 3.0
-  fee_rate: 0.003                 # paper/backtest (your Wallex TMN taker fee); live reads it from Wallex
+  fee_rate: 0.0013
   max_slippage_pct: 0.3
-  max_spread_pct: 0.8
-  drawdown_steps: [[5, 0.75], [10, 0.5], [15, 0.25]]
+  max_spread_pct: 0.5
+  drawdown_steps:
+  - - 5
+    - 0.75
+  - - 10
+    - 0.5
+  - - 15
+    - 0.25
   losing_streak_cut_after: 3
   probation_trades: 5
-  stale_data_bars: 2.5
-
+  stale_data_bars: 1.5
 execution:
   fill_timeout_seconds: 20
-
-review:                           # Claude reviews every ENTRY (never exits); can only veto
+review:
   enabled: true
   model: claude-opus-5-5
   effort: medium
-  min_confidence: 0.6
-  on_error: reject                # if Claude is unreachable: reject (safe) or approve
-
-portfolio:                        # manage coins already in the account
-  adopt_holdings: true            # existing coins (>= min order) become managed positions
-  adopted_stop_atr_mult: 3.0      # wider stop for holdings that were investments, not signals
-  funding_assets: [USDT]          # sold for Toman when an approved entry needs cash
-  rotation: true                  # may sell a weaker position to buy a stronger coin
+  min_confidence: 0.5
+  on_error: reject
+portfolio:
+  adopt_holdings: false
+  adopted_stop_atr_mult: 3.0
+  funding_assets: []
+  rotation: false
   rotation_margin: 0.02
   max_capital_pct: 100
-  min_volume_24h_quote: 100000000
-
-universe:                         # scan ALL markets (one bulk call); trade only liquid ones
+  min_volume_24h_quote: 15000
+universe:
   enabled: true
-  min_volume_24h_quote: 5000000000
-  max_spread_pct: 0.5
-  max_symbols: 25
-  max_entries_per_bar: 3
+  min_volume_24h_quote: 15000
+  max_spread_pct: 0.4
+  max_symbols: 10
+  max_entries_per_bar: 2
   rescan_minutes: 60
-
-llm:                              # how Claude is reached
-  backend: auto                   # auto = API key if set, else your subscription via the `claude` CLI
-  max_calls_per_day: 60           # safety valve; entry reviews keep the last 20% for themselves
+llm:
+  backend: auto
+  max_calls_per_day: 60
   timeout_seconds: 240
   cli_path: claude
-
-signals:                          # Telegram channels: trade calls (scored) and macro news
+signals:
   enabled: false
   max_age_hours: 12
-  poll_minutes: 15                # channels are checked every 15 min
-  parse_min_batch: 8              # trade-call posts are parsed in one Claude call once 8 are queued...
-  parse_max_wait_minutes: 60      # ...or the oldest has waited an hour
-  macro_min_batch: 10             # news posts: 10 per batch or 2 h, whichever comes first
+  poll_minutes: 15
+  parse_min_batch: 8
+  parse_max_wait_minutes: 60
+  macro_min_batch: 10
   macro_max_wait_minutes: 120
-  can_originate: false            # channels never start trades; they only inform Claude's review
+  can_originate: false
   min_reliability: 0.55
   parse_model: claude-opus-5-5
   sources:
-    - {type: telegram_web, channels: [parvazcapital_tel], role: macro}    # macro/FX/gold news
-    - {type: telegram_web, channels: [tofan_trade], role: signals}        # 25x scalp calls; scored only
-    - {type: file, path: data/signals_inbox.jsonl}                         # `tradebot signals-add`
-    # - {type: telegram, channels: [hamiboursegroup], role: macro}   # needs `tradebot signals-login --phone ...`
-
-learning:                         # self-improvement
+  - type: telegram_web
+    channels:
+    - parvazcapital_tel
+    role: macro
+  - type: telegram_web
+    channels:
+    - tofan_trade
+    role: signals
+  - type: file
+    path: data/signals_inbox.jsonl
+  - type: telegram
+    channels:
+    - hamiboursegroup
+    role: macro
+learning:
   enabled: true
-  optimize_every_hours: 24
-  train_days: 120
-  test_days: 45
-  min_improvement: 0.10
+  optimize_every_hours: 168
+  train_days: 730
+  test_days: 180
+  min_improvement: 0.1
   min_test_trades: 5
   min_wf_efficiency: 0.3
   post_mortem: true
   max_lessons: 25
-
-dashboard:                        # read-only; open http://127.0.0.1:8765
+  auto_adopt: false
+  cf_horizon_bars: 20
+dashboard:
   enabled: true
   host: 127.0.0.1
   port: 8765
-
-paper_starting_quote: 100000000   # 100M Toman of play money
-# paper_starting_balances: {TMN: 300000, BTC: 0.0025, USDT: 7}   # rehearse with your real mix
+paper_starting_quote: 100
 data_dir: data
+core:
+  enabled: true
+  assets:
+    BTCUSDT: 0.5
+    XAUTUSDT: 0.3
+  sma: 100
+  band_pct: 2.0
+  drift_pct: 10.0
+  catastrophic_stop_pct: 25.0
+  max_spread_pct: 1.0
+  satellite_max_pct: 20.0
+  dry_run: true
+sweep:
+  enabled: true
+  min_order_tmn: 100000
+  max_usdt_per_day: 1000
+  every_minutes: 60
+  max_premium_pct: 3.0

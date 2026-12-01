@@ -41,6 +41,13 @@ The agent lives in `src/tradebot/`. Everything goes through the CLI:
    positive test return, >= 5 test trades, beats current by 0.10 score, walk-forward
    efficiency >= 0.3). "Not adopted" is a normal, healthy outcome.
 
+### C2. "Is there a better strategy?" -> research
+1. `tradebot research core [--assets ...] [--sma N --band B] [--grid]`
+2. Always report: CAGR, max drawdown, Sharpe, trades/yr at BOTH cost levels, the two benchmarks,
+   the number of variants tried so far and the deflated Sharpe. Below ~0.95 it may be luck.
+3. New strategy ideas go through `research.py` (simulate + report + log_trial) before any code
+   reaches the live engine.
+
 ### D. "How are we doing?" -> status
 1. `tradebot status --json` (add `--mode live` for the live journal).
 2. Summarize: mode, equity, today P&L, drawdown, open positions with stops,
@@ -64,6 +71,14 @@ The agent lives in `src/tradebot/`. Everything goes through the CLI:
 - Health: `tradebot status --mode live --json` (status.ts fresh = alive), logs in `data/logs/live.log`.
 - The user granted full autonomy for the funds already on the account; still never change risk
   caps, raise budgets, or move money off the exchange without being asked.
+
+## The live setup (since 2026-12-01)
+- Account currency USDT. Core = BTCUSDT 50% / XAUTUSDT 30% only while each daily close is
+  above its 100-day average (2% band); satellite = daily Donchian breakout on liquid USDT pairs,
+  at most 20% of equity, Claude reviews entries (min confidence 0.5, set by the user).
+- The core state, targets and last rebalance are in `tradebot status --json` -> status.core.
+- USDT/Toman is often halted at night (21:00-09:00 Tehran) or capped; sweep failures there are
+  expected and retried with back-off.
 
 ## Defaults
 

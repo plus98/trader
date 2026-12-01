@@ -240,3 +240,11 @@ def test_score_call_and_simulate_r():
     assert score_call(s, bars) == ("win", 10.0)
     assert simulate_r(bars, entry=100, stop=98, tp=106) == (3.0, "take_profit")
     assert simulate_r(bars, entry=100, stop=99.5, tp=106) == (-1.0, "stop")
+
+
+def test_wallex_error_includes_specific_reason():
+    def h(req):
+        return httpx.Response(422, json={"message": "invalid input", "success": False, "code": 422,
+                                         "result": {"symbol": ["orders in USDTTMN are not possible"]}})
+    with pytest.raises(Exception, match="USDTTMN are not possible"):
+        _wallex(h).orderbook("USDTTMN")

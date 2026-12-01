@@ -87,6 +87,11 @@ class WallexExchange(Exchange):
                 raise ExchangeError(f"non-JSON response {r.status_code} on {path}: {r.text[:200]}")
             if r.status_code >= 400 or (isinstance(data, dict) and data.get("success") is False):
                 msg = data.get("message") if isinstance(data, dict) else str(data)
+                res = data.get("result") if isinstance(data, dict) else None
+                if isinstance(res, dict) and res:   # the specific reason hides here, e.g. market closed
+                    detail = "; ".join(f"{k}: {' '.join(map(str, v)) if isinstance(v, list) else v}"
+                                       for k, v in res.items())
+                    msg = f"{msg} ({detail})" if msg else detail
                 code = data.get("code", r.status_code) if isinstance(data, dict) else r.status_code
                 raise ExchangeError(msg or "request failed", code=code, payload=data)
             return data

@@ -1,19 +1,30 @@
 # Self-improving trading agent
 
-Rule-based strategies propose trades, a hard-coded risk manager sizes them, **Claude reviews
-every entry (and can only veto)**, and four feedback loops make the agent better over time.
-Wallex (Iranian crypto exchange) is the first venue; the design is venue-neutral so forex, the
-Tehran Stock Exchange or metals can be added as adapters.
+A dollar-based trading agent for the Iranian exchange Wallex (venue-neutral design, so other
+exchanges and asset classes can be added as adapters).
 
-```
-             ┌────────────── self-improvement (bounded) ───────────────┐
-             │ walk-forward champion/challenger · post-mortem lessons   │
-             │ veto calibration · channel reliability scoring           │
-             └───────▲───────────────────▲───────────────────▲─────────┘
-candles ─► strategy ─┴─► guards ─► risk sizing ─► Claude review ─► order ─► journal ─► dashboard
-                         (kill switch, stale data,    (veto only)      (marketable
-signal channels ─► Claude parser ─► "expert opinions" ──┘                limit, IOC)
-```
+* **Core (most of the money):** hold BTC and gold (XAUT) only while their **daily close is above
+  the 100-day average** (2% hysteresis band); otherwise sit in USDT. A handful of trades per year.
+* **Satellite (≤ 20%):** the breakout strategy on **daily** candles across liquid USDT pairs,
+  each entry reviewed by Claude (veto only), ranked, risk-sized, with ATR stops.
+* **Cash is USDT, not Toman.** Idle Toman is swept into USDT (with back-off when the central bank
+  halts or caps USDT/Toman trading).
+* Self-improvement loops (walk-forward optimizer, lessons, veto calibration, channel scoring),
+  Telegram news layer, read-only dashboard with benchmarks (hold BTC / hold USDT).
+
+## Why this setup (measured 2026-12-01; details in the git history)
+
+| Finding | Evidence |
+|---|---|
+| The original 4h breakout **lost money in dollars** after fees | BTC −44%, ETH −41%, XRP −25% (2021–2026, 0.30% fee); ~45 trades/coin/yr |
+| The same rules on **daily** bars are profitable | profit factor > 1 on 8 of 8 assets at both 0.13% and 0.30% fees |
+| BTC+gold daily trend allocation is robust | `tradebot research core --grid`: all 30 settings beat holding (2021–2026: 13–24%/yr, Sharpe 0.74–1.16, max DD 19–39% vs BTC hold 1%/yr, 77% DD); deflated Sharpe 0.99 |
+| Toman lost 60% vs the dollar in a year | USDTTMN 119,754 → 296,603 |
+| USDT pairs cost less than half | 0.13% vs 0.30% taker on Wallex |
+| Dead ends | triangular arbitrage (0/40 loops profitable after fees), RSI-2 dip buying, cross-sectional momentum, market making, LLM-only trading |
+
+Past results do not guarantee future ones. ~40 variants were tried; the robust conclusion is the
+broad one: slow trend, few trades, dollars as cash.
 
 ## Quick start
 
@@ -91,12 +102,30 @@ tmux kill-session -t tradebot                 # stop everything
 ```
 Logs: `data/logs/live.log`. Dashboard: http://127.0.0.1:8765 (use an SSH tunnel from elsewhere).
 
+## Research harness
+
+```bash
+tradebot research core                         # the live core rule on Binance daily history
+tradebot research core --grid                  # SMA 50-200 x band 0-5% robustness grid
+tradebot research core --assets BTCUSDT:1.0    # any weights
+```
+Every variant is logged (`research_trials` in `data/shared.db`) and the report includes a
+**deflated Sharpe ratio** that accounts for how many variants were tried. Gold history uses PAXG.
+`research.lookahead_ok` checks that a signal never peeks at future data.
+
+## Switching an existing journal to USDT
+Stop the agent, back up `data/live/`, then `tradebot migrate-quote --mode live --dry-run` and
+without `--dry-run`. The engine refuses to start if the journal's currency differs from the
+config's. History is kept; charts stay continuous (each equity row records its unit).
+
 ## What each part does
 
 | Part | File | Notes |
 |---|---|---|
 | Venue adapters | `exchange/` | `wallex.py` (verified against the live public API), `paper.py` (real prices, simulated fills). Registry in `base.py`. |
 | Strategies | `strategies/library.py` | EMA cross, RSI reversion, Donchian breakout, MACD trend, Bollinger reversion, Ensemble vote. Each declares a `param_space` for the optimizer. |
+| Core allocator | `allocator.py` | Pure trend/hysteresis/rebalance rules used by both live trading and research. |
+| Research | `research.py` | Binance history cache, daily portfolio simulator, report, deflated Sharpe, trial log, lookahead check. |
 | Portfolio | `portfolio.py` | Adoption, funding plan (cash first, then rotation out of the weakest position), order-book slippage estimate, trend score. |
 | Risk | `risk.py` | ATR stops, fixed-fractional sizing, hard order cap, daily loss limit, trade-count limit, losing-streak pause, stepped drawdown de-risking, probation for new params. Stops only move up. |
 | Claude | `llm.py` | Backends (subscription CLI / API) behind a metered wrapper with a daily budget. Entry review (approve/reject + confidence), batched channel-post parser (Persian aware), post-mortem lessons. JSON-schema outputs. |
