@@ -135,6 +135,7 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
         "universe": j.get("universe"),
         "rates": rates_view(shared, max_calls),
         "context": shared.get("context_feeds") if shared else None,
+        "venues": {"nobitex": shared.get("venue_nobitex")} if shared else {},
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),
         "equity": [[r["ts"], r["equity"]] for r in eq],

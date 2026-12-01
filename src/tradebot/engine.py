@@ -992,6 +992,36 @@ class Engine:
         self.journal.event("sweep", f"converted {order.executed_quote:,.0f} Toman to {order.executed_qty} USDT "
                                     f"@ {order.avg_price:,.0f}")
 
+    def _watch_nobitex(self) -> None:
+        """Read-only view of the user's Nobitex account (balance, spreads) for the dashboard.
+        Trading there is done by a separate agent instance with exchange.name: nobitex."""
+        if not ((os.environ.get("NOBITEX_API_KEY") or os.environ.get("NOBITEX_API"))
+                and (os.environ.get("NOBITEX_PRIVATE_KEY") or os.environ.get("NOBITEX_SECRET"))):
+            return
+        try:
+            from .exchange.nobitex import NobitexExchange
+            nb = NobitexExchange()
+            bal = nb.balances()
+            st = nb.market_stats()
+            u = st.get("USDTTMN")
+            total = 0.0
+            for a, b in bal.items():
+                if b.total <= 0:
+                    continue
+                if a == "USDT":
+                    total += b.total
+                elif a == "TMN" and u and u.ask:
+                    total += b.total / u.ask
+                elif f"{a}USDT" in st and st[f"{a}USDT"].bid:
+                    total += b.total * st[f"{a}USDT"].bid
+            spreads = {s: round(st[s].spread_pct, 3) for s in ("BTCUSDT", "XAUTUSDT", "ETHUSDT")
+                       if s in st and st[s].spread_pct is not None}
+            self.shared.set("venue_nobitex", {"ts": int(time.time()), "value_usdt": round(total, 2),
+                                              "balances": {a: b.total for a, b in bal.items() if b.total > 0},
+                                              "spreads_pct": spreads})
+        except Exception as e:     # never let the side view disturb trading
+            log.info("nobitex watch failed: %s", e)
+
     def flatten(self, symbol: str | None = None) -> None:
         for s, p in self.journal.positions().items():
             if symbol in (None, s):
@@ -1018,6 +1048,8 @@ class Engine:
             self._update_regime()
         if self._due("context_feeds", 3600):
             self.context.refresh()
+        if self.cfg.exchange.name != "nobitex" and self._due("venue_nobitex", 900):
+            self._watch_nobitex()
         if self.nerkh and self.nerkh.enabled and self._due("nerkh_check", 300) and self.nerkh.due():
             self.nerkh.refresh()
         if L.enabled and L.post_mortem and self._due("post_mortem", 300):

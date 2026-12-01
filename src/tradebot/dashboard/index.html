@@ -377,6 +377,11 @@ function contextCard(cx) {
   if (it.btc_funding_pct_8h != null) rows.push(["BTC funding rate (8h)", pct(it.btc_funding_pct_8h)]);
   if (it.wallex_vs_binance_pct != null) rows.push(["Wallex BTC vs Binance", pct(it.wallex_vs_binance_pct)]);
   if (it.wallex_vs_nobitex_pct != null) rows.push(["Wallex BTC vs Nobitex", pct(it.wallex_vs_nobitex_pct)]);
+  const nb = (lastState && lastState.venues && lastState.venues.nobitex) || null;
+  if (nb) {
+    rows.push(["Nobitex account", nb.value_usdt ? usd(nb.value_usdt) : "empty (deposit to trade there)"]);
+    for (const [s, v] of Object.entries(nb.spreads_pct || {})) rows.push([`Nobitex ${s} spread`, nf2.format(v) + "%"]);
+  }
   $("ctxsub").textContent = cx && cx.ts ? `Updated ${t(cx.ts)} · shown to Claude in every review` : "Free public feeds, refreshed hourly";
   table("context", ["Feed", { label: "Now", num: true }], rows, "Appears after the first hourly refresh");
 }
