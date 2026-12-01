@@ -78,7 +78,7 @@ signals:                          # Telegram channels: trade calls (scored) and 
     - {type: telegram_web, channels: [parvazcapital_tel], role: macro}    # macro/FX/gold news
     - {type: telegram_web, channels: [tofan_trade], role: signals}        # 25x scalp calls; scored only
     - {type: file, path: data/signals_inbox.jsonl}                         # `tradebot signals-add`
-    # - {type: telegram, channels: ["@hamiboursegroup"]}   # preview disabled: needs `tradebot signals-login`
+    # - {type: telegram, channels: [hamiboursegroup], role: macro}   # needs `tradebot signals-login --phone ...`
 
 learning:                         # self-improvement
   enabled: true

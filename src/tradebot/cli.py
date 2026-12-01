@@ -289,10 +289,19 @@ def cmd_lessons(a):
 
 
 def cmd_signals_login(a):
+    """Two steps, no prompts:  --phone +98912...  (Telegram sends a code)  then  --code 12345."""
     cfg = _cfg(a)
     from .signals.sources import TelegramSource
-    tg = [s for s in cfg.signals.sources if s.get("type") == "telegram"]
-    TelegramSource(channels=tg[0].get("channels", []) if tg else [], state_dir=cfg.data_path).login()
+    tg = TelegramSource(channels=[], state_dir=cfg.data_path)
+    if a.phone:
+        tg.send_code(a.phone)
+        print("Telegram sent a login code to your Telegram app (or SMS). Now run:\n"
+              "  tradebot signals-login --code <code>   (add --password <pw> if you use 2-step verification)")
+    elif a.code:
+        who = tg.sign_in(a.code, a.password)
+        print(f"logged in to Telegram as {who}; session saved (owner-only file) in {cfg.data_path}")
+    else:
+        print("logged in" if tg.is_authorized() else "not logged in: run with --phone first")
 
 
 def cmd_signals_add(a):
@@ -352,7 +361,10 @@ def main(argv=None):
     sp.add_argument("--symbol")
     sp.add_argument("--live", action="store_true")
     add("lessons", cmd_lessons, "lessons the agent has learned")
-    add("signals-login", cmd_signals_login, "one-time Telegram login for channel reading")
+    sp = add("signals-login", cmd_signals_login, "one-time Telegram login for channel reading")
+    sp.add_argument("--phone", help="international format, e.g. +98912...")
+    sp.add_argument("--code", help="the login code Telegram sent you")
+    sp.add_argument("--password", help="only if the account has two-step verification")
     sp = add("signals-add", cmd_signals_add, "add a channel post to the file inbox")
     sp.add_argument("channel")
     sp.add_argument("text")

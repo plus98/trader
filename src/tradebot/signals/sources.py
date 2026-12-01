@@ -105,10 +105,53 @@ class TelegramSource(SignalSource):
             raise RuntimeError("set TELEGRAM_API_ID and TELEGRAM_API_HASH in .env")
         return TelegramClient(self.session, int(api_id), api_hash)
 
-    def login(self) -> None:
-        with self._client() as client:   # interactive phone/code prompt on first run
+    # ---- non-interactive two-step login (works from scripts and `!` commands) ----
+    def send_code(self, phone: str) -> None:
+        client = self._client()
+        client.connect()
+        try:
+            sent = client.send_code_request(phone)
+            pending = self.state_file.with_name("telegram_login_pending.json")
+            pending.write_text(json.dumps({"phone": phone, "hash": sent.phone_code_hash}))
+            os.chmod(pending, 0o600)
+        finally:
+            client.disconnect()
+        self._protect()
+
+    def sign_in(self, code: str, password: str | None = None) -> str:
+        from telethon.errors import SessionPasswordNeededError
+        pending = self.state_file.with_name("telegram_login_pending.json")
+        if not pending.exists():
+            raise RuntimeError("run `tradebot signals-login --phone <number>` first")
+        p = json.loads(pending.read_text())
+        client = self._client()
+        client.connect()
+        try:
+            try:
+                client.sign_in(phone=p["phone"], code=code, phone_code_hash=p["hash"])
+            except SessionPasswordNeededError:
+                if not password:
+                    raise RuntimeError("this account has two-step verification: add --password")
+                client.sign_in(password=password)
             me = client.get_me()
-            print(f"logged in to Telegram as {getattr(me, 'username', None) or me.id}")
+            pending.unlink(missing_ok=True)
+            return getattr(me, "username", None) or str(me.id)
+        finally:
+            client.disconnect()
+            self._protect()
+
+    def is_authorized(self) -> bool:
+        client = self._client()
+        client.connect()
+        try:
+            return client.is_user_authorized()
+        finally:
+            client.disconnect()
+
+    def _protect(self) -> None:
+        """The session file is a full login to the Telegram account: owner-only permissions."""
+        for f in self.state_file.parent.glob("telegram.session*"):
+            os.chmod(f, 0o600)
 
     def fetch(self) -> list[RawPost]:
         last = json.loads(self.state_file.read_text()) if self.state_file.exists() else {}
