@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -135,6 +136,22 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
     }
 
 
+def _finite(o):
+    """Browsers reject Infinity/NaN in JSON (Python emits them, e.g. a profit factor with no
+    losing trades). Replace them with null."""
+    if isinstance(o, float):
+        return o if math.isfinite(o) else None
+    if isinstance(o, dict):
+        return {k: _finite(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_finite(v) for v in o]
+    return o
+
+
+def to_json(obj) -> bytes:
+    return json.dumps(_finite(obj), default=str, allow_nan=False).encode()
+
+
 def make_handler(j: Journal, shared: Journal | None = None, max_calls: int = 6):
     class H(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
@@ -142,7 +159,7 @@ def make_handler(j: Journal, shared: Journal | None = None, max_calls: int = 6):
                 self._send(200, "text/html; charset=utf-8", INDEX)
             elif self.path == "/api/state":
                 try:
-                    body = json.dumps(snapshot(j, shared, max_calls), default=str).encode()
+                    body = to_json(snapshot(j, shared, max_calls))
                     self._send(200, "application/json", body)
                 except Exception as e:  # pragma: no cover
                     self._send(500, "application/json", json.dumps({"error": str(e)}).encode())

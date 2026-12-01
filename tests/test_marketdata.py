@@ -77,3 +77,11 @@ def test_account_view_uses_usdt_until_nerkh_then_free_market(tmp_path):
     v = account_view(j, shared)
     assert [p[2] for p in v["points"]] == [10, 10, 15]     # 3M/300k, 3M/300k, then 3M/200k
     assert "then free-market" in v["usd_source"]
+
+
+def test_dashboard_json_never_contains_infinity_or_nan():
+    import json
+    from tradebot.dashboard.server import to_json
+    body = to_json({"pf": float("inf"), "x": [float("nan"), 1.5], "n": {"y": float("-inf")}})
+    assert json.loads(body) == {"pf": None, "x": [None, 1.5], "n": {"y": None}}
+    assert b"Infinity" not in body and b"NaN" not in body

@@ -450,12 +450,20 @@ function macroCard(m) {
 
 let lastState = null;
 async function refresh() {
+  let data;
   try {
     const r = await fetch("/api/state", { cache: "no-store" });
-    lastState = await r.json();
-    render(lastState);
+    data = await r.json();
   } catch (e) {
     $("updated").textContent = "⚠ dashboard cannot reach the bot";
+    return;
+  }
+  lastState = data;
+  try {
+    render(data);
+  } catch (e) {
+    $("updated").textContent = "⚠ display error: " + e.message;
+    console.error(e);
   }
 }
 refresh();
