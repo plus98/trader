@@ -1,0 +1,107 @@
+# Self-improving trading agent
+
+Rule-based strategies propose trades, a hard-coded risk manager sizes them, **Claude reviews
+every entry (and can only veto)**, and four feedback loops make the agent better over time.
+Wallex (Iranian crypto exchange) is the first venue; the design is venue-neutral so forex, the
+Tehran Stock Exchange or metals can be added as adapters.
+
+```
+             ┌────────────── self-improvement (bounded) ───────────────┐
+             │ walk-forward champion/challenger · post-mortem lessons   │
+             │ veto calibration · channel reliability scoring           │
+             └───────▲───────────────────▲───────────────────▲─────────┘
+candles ─► strategy ─┴─► guards ─► risk sizing ─► Claude review ─► order ─► journal ─► dashboard
+                         (kill switch, stale data,    (veto only)      (marketable
+signal channels ─► Claude parser ─► "expert opinions" ──┘                limit, IOC)
+```
+
+## Quick start
+
+```bash
+uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
+cp config.example.yaml config.yaml      # edit symbols / risk
+cp .env.example .env                    # add ANTHROPIC_API_KEY (and WALLEX_API_KEY for live)
+
+.venv/bin/tradebot analyze BTCTMN -t 4h
+.venv/bin/tradebot backtest BTCTMN -s all -t 4h -d 365
+.venv/bin/tradebot run                  # paper trading + dashboard at http://127.0.0.1:8765
+```
+
+**Live trading** requires all three: `mode: live` in `config.yaml`, `WALLEX_API_KEY` in `.env`
+(Read + Trade permissions only, never Withdrawal), and `tradebot run --live` followed by typing
+`LIVE`. Start with the small `max_order_quote` cap and raise it deliberately.
+
+## What each part does
+
+| Part | File | Notes |
+|---|---|---|
+| Venue adapters | `exchange/` | `wallex.py` (verified against the live public API), `paper.py` (real prices, simulated fills). Registry in `base.py`. |
+| Strategies | `strategies/library.py` | EMA cross, RSI reversion, Donchian breakout, MACD trend, Bollinger reversion, Ensemble vote. Each declares a `param_space` for the optimizer. |
+| Risk | `risk.py` | ATR stops, fixed-fractional sizing, hard order cap, daily loss limit, trade-count limit, losing-streak pause, stepped drawdown de-risking, probation for new params. Stops only move up. |
+| Claude | `llm.py` | Entry review (approve/reject + confidence), channel post parser (Persian aware), post-mortem lessons. JSON-schema outputs, refusal fallbacks on. |
+| Signals | `signals/` | Sources: JSONL inbox (works now), Telegram (Telethon), Bale bot. Each call is scored against real prices; reliability uses a Beta(2,2) prior. |
+| Learning | `learning.py` | The four self-improvement loops (below). |
+| Engine | `engine.py` | The loop. Exits are never sent to Claude. Optimization runs in a background thread. |
+| Journal | `journal.py` | SQLite (`data/<mode>/journal.db`): fills, trades, decisions, lessons, signals, optimizations. |
+| Dashboard | `dashboard/` | Read-only page, no buttons, binds to 127.0.0.1. |
+| Claude Code skill | `.claude/skills/trading/SKILL.md` | Lets Claude in the terminal analyze, backtest, optimize and report via the CLI. |
+
+## Self-improvement (and its limits)
+
+1. **Walk-forward champion/challenger**: every strategy × parameter set is fitted on the
+   last `train_days`, the best are tested on the following unseen `test_days`. A challenger
+   replaces the current setup only if, out of sample, it is profitable, made >= 5 trades,
+   beats the current setup by `min_improvement`, and keeps >= 30% of its training score
+   (walk-forward efficiency; lower means overfit). New parameters then trade at half risk for
+   `probation_trades` trades.
+2. **Post-mortem lessons**: after every closed trade Claude answers *execution or strategy?
+   good or bad process? asset or market?* and writes one testable lesson. Only the newest
+   `max_lessons` stay active; they are shown to the reviewer on every entry.
+3. **Veto calibration**: every vetoed trade is simulated with its planned stop/target. The
+   reviewer sees whether its vetoes have been saving or costing money.
+4. **Channel reliability**: every channel call is scored (target before stop, or the 48h
+   move). Opinions reach Claude with their track record; `can_originate` lets proven channels
+   propose trades (still subject to risk + review).
+
+Self-improvement can never change risk limits, mode, or order caps.
+
+## Adding a venue (forex, TSE, gold…)
+
+```python
+from tradebot.exchange.base import Exchange, register
+from tradebot.models import AssetClass, MarketInfo
+
+@register("my_broker")
+def _factory(api_key=None, **kw): return MyBroker(api_key)
+
+class MyBroker(Exchange):
+    def markets(self): ...            # MarketInfo(asset_class=AssetClass.STOCK, lot_size=..., price_band_pct=5)
+    def candles(self, symbol, timeframe, start, end): ...
+    def orderbook(self, symbol): ...
+    def balances(self): ...
+    def place_limit_order(self, symbol, side, quantity, price, client_id): ...
+    def get_order(self, client_id): ...
+    def cancel_order(self, client_id): ...
+    def is_market_open(self, symbol, now): ...   # e.g. TSE Sat–Wed 09:00–12:30 Tehran
+```
+
+Then set `exchange.name: my_broker`. Short selling / leverage (forex, futures) will need a
+`direction` on `Position`; everything else is shared.
+
+## Wallex notes (verified 2026-12-01)
+
+* Candles: only resolutions `1`, `60` and `D` really work; others are built by aggregation.
+  Max ~600 bars per call, so the client pages.
+* Some markets (e.g. `USDTTMN`) disable market orders, so the agent always uses marketable
+  LIMIT orders and cancels any unfilled remainder.
+* No testnet. Unverified without a key: exact order status values and whether balance `value`
+  includes `locked` (we assume it does, which under-estimates free funds = safe). Run
+  `tradebot balance` once after adding a key and compare with the Wallex app.
+
+## Tests
+
+`.venv/bin/pytest -q`: indicators, sizing, backtest cost model, Wallex request/response
+handling (mocked HTTP), paper fills, engine end-to-end with a fake venue and scripted Claude,
+channel scoring, optimizer guardrails.
+
+Not financial advice. Backtests over-state live results; start small.

@@ -1,0 +1,452 @@
+"""The trading loop.
+
+Per tick, for every symbol:
+  manage the open position (stop / take-profit / trailing / strategy exit)  -> never reviewed
+  on each newly CLOSED bar while flat: strategy signal (or a trusted channel call)
+     -> guards (kill switch, stale data, market hours, circuit breakers, spread)
+     -> risk sizing (with de-risking multipliers)
+     -> Claude review (veto only)
+     -> marketable limit order, wait, cancel remainder
+Housekeeping on timers: channel ingest/scoring, post-mortems, veto counterfactuals, walk-forward
+optimisation. Everything is written to the journal, which the dashboard reads.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+
+from . import indicators as ind
+from . import learning
+from .config import Config
+from .exchange import Exchange, ExchangeError, PaperExchange, create_exchange
+from .exchange.base import TIMEFRAMES, closed_only
+from .journal import Journal
+from .llm import LLM, LLMError, review_trade
+from .models import Action, OrderBook, Position, Side
+from .risk import RiskManager, round_down
+from .signals import SignalService, build_sources
+from .strategies import build
+
+log = logging.getLogger(__name__)
+
+
+def utc_day_start(ts: float) -> int:
+    d = datetime.fromtimestamp(ts, tz=timezone.utc)
+    return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
+
+
+class Engine:
+    def __init__(self, cfg: Config, live: bool = False):
+        self.cfg = cfg
+        self.live = live
+        self.data_ex: Exchange = create_exchange(
+            cfg.exchange.name, api_key=os.environ.get("WALLEX_API_KEY") if live else None,
+            base_url=cfg.exchange.base_url, timeout=cfg.exchange.timeout)
+        self.journal = Journal(cfg.data_path / "journal.db")
+        markets = self.data_ex.markets()
+        missing = [s for s in cfg.symbols if s not in markets]
+        if missing:
+            raise ValueError(f"symbols not found on {cfg.exchange.name}: {missing}")
+        quotes = {markets[s].quote for s in cfg.symbols}
+        if len(quotes) != 1:
+            raise ValueError(f"all symbols must share one quote currency, got {quotes}")
+        self.quote = quotes.pop()
+        if live:
+            self.ex = self.data_ex
+        else:
+            self.ex = PaperExchange(self.data_ex, self.quote, cfg.paper_starting_quote,
+                                    cfg.risk.fee_rate, cfg.data_path / "paper_balances.json")
+        self.risk = RiskManager(cfg.risk)
+        need_llm = cfg.review.enabled or cfg.signals.enabled or cfg.learning.post_mortem
+        self.llm = LLM(cfg.review.model, cfg.review.effort) if need_llm else None
+        self.parse_llm = LLM(cfg.signals.parse_model, "low") if cfg.signals.enabled else None
+        self.signals = None
+        if cfg.signals.enabled:
+            sources = build_sources(cfg.signals.sources, cfg.data_path)
+            self.signals = SignalService(self.journal, sources, self.parse_llm, self.data_ex, self.quote)
+        self.kill_file = cfg.data_path / "KILL"
+        self._timers: dict[str, float] = {}
+        self._opt_thread: threading.Thread | None = None
+        self.stop_event = threading.Event()
+
+    # ================================================================ loop
+    def run_forever(self) -> None:
+        self.journal.event("engine", f"started in {'LIVE' if self.live else 'paper'} mode on "
+                                     f"{', '.join(self.cfg.symbols)} {self.cfg.timeframe}")
+        while not self.stop_event.is_set():
+            t0 = time.time()
+            try:
+                self.tick()
+            except ExchangeError as e:
+                self.journal.event("exchange", str(e), "error")
+            except Exception as e:  # keep running; surface on the dashboard
+                log.exception("tick failed")
+                self.journal.event("engine", f"tick failed: {e!r}", "error")
+            try:
+                self.housekeeping()
+            except Exception as e:
+                log.exception("housekeeping failed")
+                self.journal.event("learning", f"housekeeping failed: {e!r}", "error")
+            self.stop_event.wait(max(1.0, self.cfg.poll_seconds - (time.time() - t0)))
+
+    def _due(self, name: str, every_s: float) -> bool:
+        now = time.time()
+        if now - self._timers.get(name, 0) >= every_s:
+            self._timers[name] = now
+            return True
+        return False
+
+    # ================================================================ tick
+    def tick(self) -> None:
+        now = time.time()
+        killed = self.kill_file.exists()
+        bal = self.ex.balances()
+        books = {s: self.ex.orderbook(s) for s in self.cfg.symbols}
+        markets = self.data_ex.markets()
+        quote_total = bal[self.quote].total if self.quote in bal else 0.0
+        equity = quote_total
+        for s in self.cfg.symbols:
+            b = bal.get(markets[s].base)
+            if b and b.total > 0:
+                equity += b.total * (books[s].best_bid or markets[s].last_price)
+        self.journal.equity_point(equity, quote_total)
+        peak = max(self.journal.get("equity_peak", equity), equity)
+        self.journal.set("equity_peak", peak)
+        day = utc_day_start(now)
+        sod = self.journal.get("sod", {})
+        if sod.get("day") != day:
+            sod = {"day": day, "equity": equity}
+            self.journal.set("sod", sod)
+        drawdown = (peak - equity) / peak * 100 if peak > 0 else 0.0
+        self._reconcile(bal)
+
+        ctx = {"now": now, "equity": equity, "free_quote": bal[self.quote].free if self.quote in bal else 0.0,
+               "drawdown": drawdown, "sod_equity": sod["equity"], "killed": killed, "balances": bal}
+        status_syms = {}
+        for s in self.cfg.symbols:
+            try:
+                status_syms[s] = self._process_symbol(s, books[s], ctx)
+            except ExchangeError as e:
+                self.journal.event("exchange", f"{s}: {e}", "error")
+                status_syms[s] = {"error": str(e)}
+        self.journal.set("status", {
+            "ts": int(now), "mode": "live" if self.live else "paper", "exchange": self.cfg.exchange.name,
+            "timeframe": self.cfg.timeframe, "quote": self.quote, "equity": equity,
+            "quote_balance": quote_total, "equity_peak": peak, "drawdown_pct": round(drawdown, 2),
+            "day_start_equity": sod["equity"], "killed": killed,
+            "review": {"enabled": self.cfg.review.enabled, "model": self.cfg.review.model},
+            "symbols": status_syms, "regime": self.journal.get("regime"),
+        })
+
+    def _reconcile(self, bal) -> None:
+        """If a position disappeared on the exchange (closed by hand), stop tracking it."""
+        if not self.live:
+            return
+        for s, p in self.journal.positions().items():
+            base = self.data_ex.market(s).base
+            have = bal[base].total if base in bal else 0.0
+            if have < p.qty * 0.5:
+                self.journal.event("reconcile", f"{s}: position {p.qty} not found on exchange "
+                                                f"(have {have}); dropping it", "warning")
+                self.journal.drop_position(s)
+
+    # ============================================================== symbol
+    def _active_strategy(self, symbol: str):
+        name, params = learning.current_setup(self.cfg, self.journal, symbol)
+        return build(name, params)
+
+    def _process_symbol(self, symbol: str, book: OrderBook, ctx: dict) -> dict:
+        now = ctx["now"]
+        tf_sec = TIMEFRAMES[self.cfg.timeframe]
+        m = self.data_ex.market(symbol)
+        candles = closed_only(self.ex.candles(symbol, self.cfg.timeframe,
+                                              int(now - self.cfg.lookback_bars * tf_sec), int(now)),
+                              self.cfg.timeframe, now)
+        strat = self._active_strategy(symbol)
+        st = {"price": book.mid, "bid": book.best_bid, "ask": book.best_ask,
+              "spread_pct": round(book.spread_pct or 0, 3), "strategy": strat.describe(),
+              "bars": len(candles)}
+        if len(candles) < strat.warmup:
+            st["note"] = f"warming up ({len(candles)}/{strat.warmup} bars)"
+            return st
+        last = candles[-1]
+        stale = now - (last.ts + tf_sec) > self.cfg.risk.stale_data_bars * tf_sec
+        new_bar = self.journal.get(f"last_bar:{symbol}") != last.ts
+        atr_now = ind.atr(candles)[-1]
+        snap = ind.snapshot(candles)
+        st.update({"last_bar": last.ts, "stale": stale, "indicators": snap})
+        if stale and self._due(f"stale:{symbol}", 3600):
+            self.journal.event("data", f"{symbol}: newest closed bar is from "
+                                       f"{datetime.fromtimestamp(last.ts, tz=timezone.utc):%Y-%m-%d %H:%M} UTC "
+                                       f"- market data looks stale, entries paused", "warning")
+
+        pos = self.journal.positions().get(symbol)
+        if pos:
+            if new_bar:
+                self.risk.update_trailing(pos, last.high, atr_now)
+                self.journal.save_position(pos)
+            bid = book.best_bid
+            exit_reason = None
+            if bid is not None and bid <= pos.stop:
+                exit_reason = "stop"
+            elif bid is not None and pos.take_profit and bid >= pos.take_profit:
+                exit_reason = "take_profit"
+            elif new_bar:
+                sig = strat.evaluate(candles)
+                st["last_signal"] = {"action": sig.action.value, "reason": sig.reason}
+                if sig.action == Action.SELL:
+                    exit_reason = f"signal: {sig.reason}"
+            if new_bar:
+                self.journal.set(f"last_bar:{symbol}", last.ts)
+            if exit_reason:
+                self._exit(symbol, pos, exit_reason, book)
+            st["position"] = self.journal.positions().get(symbol).__dict__ if self.journal.positions().get(symbol) else None
+            return st
+
+        if not new_bar:
+            st["last_signal"] = self.journal.get(f"last_signal:{symbol}")
+            return st
+        self.journal.set(f"last_bar:{symbol}", last.ts)
+        sig = strat.evaluate(candles)
+        origin = "strategy"
+        if sig.action != Action.BUY and self.signals and self.cfg.signals.can_originate:
+            ch = self._trusted_channel_call(m.base)
+            if ch:
+                sig.action, sig.reason, sig.strength, origin = Action.BUY, ch, 0.5, "channel"
+        sig_d = {"action": sig.action.value, "reason": sig.reason, "ts": last.ts, "origin": origin}
+        self.journal.set(f"last_signal:{symbol}", sig_d)
+        st["last_signal"] = sig_d
+        if sig.action != Action.BUY:
+            return st
+
+        # -------- guards
+        cons_losses = self.journal.consecutive_losses()
+        block = None
+        if ctx["killed"]:
+            block = "kill switch is on"
+        elif stale:
+            block = "market data is stale"
+        elif not self.ex.is_market_open(symbol, now):
+            block = "market closed"
+        elif (book.spread_pct or 99) > self.cfg.risk.max_spread_pct:
+            block = f"spread {book.spread_pct:.2f}% > {self.cfg.risk.max_spread_pct}%"
+        else:
+            block = self.risk.circuit_breaker(
+                equity_start_of_day=ctx["sod_equity"],
+                realized_today=self.journal.realized_since(utc_day_start(now)),
+                trades_today=self.journal.entries_since(utc_day_start(now)),
+                consecutive_losses=cons_losses)
+        if block:
+            self.journal.decision(symbol, strat.name, "BUY", sig.reason, "blocked", block)
+            return st
+
+        # -------- sizing
+        fee_rate = self.ex.taker_fee_rate(symbol) or self.cfg.risk.fee_rate
+        active = self.journal.active_params(symbol)
+        since_change = None
+        if active:
+            since_change = self.journal.rows("SELECT COUNT(*) n FROM closed_trades WHERE opened_at>=?",
+                                             (active["since"],))[0]["n"]
+        mult, mult_why = self.risk.risk_multiplier(drawdown_pct=ctx["drawdown"],
+                                                   consecutive_losses=cons_losses,
+                                                   trades_since_param_change=since_change)
+        entry_px = book.best_ask or last.close
+        size = self.risk.size_entry(equity=ctx["equity"], free_quote=ctx["free_quote"], price=entry_px,
+                                    atr=atr_now, amount_precision=m.amount_precision,
+                                    fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
+        if not size.ok:
+            self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked", size.reason)
+            return st
+
+        context = self._review_context(symbol, strat, sig, origin, candles, snap, book, m, size,
+                                       entry_px, ctx, mult, mult_why)
+        # -------- Claude review
+        review = None
+        if self.cfg.review.enabled:
+            try:
+                review = review_trade(self.llm, context)
+            except (LLMError, ValueError) as e:
+                review = {"decision": "approve" if self.cfg.review.on_error == "approve" else "reject",
+                          "confidence": 0.0 if self.cfg.review.on_error == "reject" else 1.0,
+                          "reasoning": f"review unavailable: {e}", "key_risks": [], "lessons_applied": []}
+                self.journal.event("review", f"{symbol}: review failed ({e}); on_error="
+                                             f"{self.cfg.review.on_error}", "warning")
+            if review["decision"] != "approve" or review["confidence"] < self.cfg.review.min_confidence:
+                self.journal.decision(symbol, strat.name, "BUY", sig.reason, "vetoed",
+                                      review.get("reasoning", ""), review, context)
+                return st
+
+        did = self.journal.decision(symbol, strat.name, "BUY", sig.reason, "approved", size.reason,
+                                    review, context)
+        self._enter(symbol, size, book, strat.name, did, sig.reason)
+        return st
+
+    def _trusted_channel_call(self, asset: str) -> str | None:
+        for o in self.signals.opinions_for(asset, self.cfg.signals.max_age_hours):
+            tr = o["channel_track_record"]
+            if (o["direction"] == "long" and tr["scored"] >= 5
+                    and tr["reliability"] >= self.cfg.signals.min_reliability):
+                return f"channel {o['channel']} (reliability {tr['reliability']}): {o['summary']}"
+        return None
+
+    def _review_context(self, symbol, strat, sig, origin, candles, snap, book, m, size, entry_px,
+                        ctx, mult, mult_why) -> dict:
+        bars = [[datetime.fromtimestamp(c.ts, tz=timezone.utc).strftime("%m-%d %H:%M"),
+                 c.open, c.high, c.low, c.close, round(c.volume, 6)] for c in candles[-30:]]
+        lb = self.journal.get(f"leaderboard:{symbol}") or {}
+        oos = next((r["test"] for r in lb.get("rows", []) if r.get("current")), None)
+        usdt = self.data_ex.markets().get("USDTTMN")
+        recent = self.journal.rows("SELECT strategy, r_multiple, exit_reason, closed_at FROM closed_trades "
+                                   "ORDER BY id DESC LIMIT 10")
+        return {
+            "symbol": symbol, "asset_class": m.asset_class.value, "timeframe": self.cfg.timeframe,
+            "origin": origin, "strategy": strat.describe(), "signal_reason": sig.reason,
+            "signal_strength": sig.strength,
+            "proposed_trade": {
+                "entry_price": entry_px, "stop": size.stop, "take_profit": size.take_profit,
+                "qty": size.qty, "notional": size.notional, "risk_amount": size.risk_amount,
+                "risk_pct_of_equity": round(size.risk_amount / ctx["equity"] * 100, 3) if ctx["equity"] else None,
+                "stop_distance_pct": round((entry_px - size.stop) / entry_px * 100, 3),
+                "risk_multiplier": mult, "risk_multiplier_reasons": mult_why, "sizing_note": size.reason},
+            "indicators": snap, "recent_bars_ohlcv": bars,
+            "market": {"spread_pct": round(book.spread_pct or 0, 3), "change_24h_pct": m.change_24h,
+                       "quote_volume_24h": m.quote_volume_24h,
+                       "usdt_tmn_change_24h_pct": usdt.change_24h if usdt else None,
+                       "regime": self.journal.get("regime")},
+            "expert_opinions": self.signals.opinions_for(m.base, self.cfg.signals.max_age_hours) if self.signals else [],
+            "lessons": [l["text"] for l in self.journal.active_lessons(self.cfg.learning.max_lessons)],
+            "your_veto_calibration": learning.calibration(self.journal),
+            "strategy_out_of_sample_test": oos,
+            "recent_closed_trades": recent,
+            "account": {"equity": ctx["equity"], "drawdown_pct": round(ctx["drawdown"], 2)},
+        }
+
+    # =========================================================== execution
+    def _execute(self, symbol: str, side: Side, qty: float, book: OrderBook):
+        slip = self.cfg.risk.max_slippage_pct / 100
+        ref = book.best_ask if side == Side.BUY else book.best_bid
+        if ref is None:
+            raise ExchangeError(f"{symbol}: empty order book")
+        limit = ref * (1 + slip) if side == Side.BUY else ref * (1 - slip)
+        cid = f"tb{uuid.uuid4().hex[:18]}"
+        order = self.ex.place_limit_order(symbol, side, qty, limit, cid)
+        deadline = time.time() + self.cfg.execution.fill_timeout_seconds
+        while order.active and time.time() < deadline:
+            time.sleep(2)
+            order = self.ex.get_order(cid)
+        if order.active:
+            self.ex.cancel_order(cid)
+            time.sleep(1)
+            order = self.ex.get_order(cid)
+        return order
+
+    def _enter(self, symbol: str, size, book: OrderBook, strategy: str, decision_id: int, why: str):
+        m = self.data_ex.market(symbol)
+        order = self._execute(symbol, Side.BUY, size.qty, book)
+        if order.executed_qty <= 0:
+            self.journal.event("execution", f"{symbol}: entry not filled ({order.status})", "warning")
+            self.journal.x("UPDATE decisions SET outcome='not_filled' WHERE id=?", (decision_id,))
+            return
+        qty = order.executed_qty
+        if self.live:  # the fee may be taken from the coin: trust the wallet, not the order
+            b = self.ex.balances().get(m.base)
+            if b:
+                qty = min(qty, b.free)
+        qty = round_down(qty, m.amount_precision)
+        px = order.avg_price or size.notional / size.qty
+        # Wallex's fee field may be denominated in the received asset; estimate in quote terms.
+        fee_quote = order.executed_quote * (self.ex.taker_fee_rate(symbol) or self.cfg.risk.fee_rate)
+        risk_per_unit = px - size.stop
+        tp = px + self.cfg.risk.take_profit_r * risk_per_unit if self.cfg.risk.take_profit_r > 0 else None
+        pos = Position(symbol=symbol, qty=qty, entry_price=px, stop=size.stop, take_profit=tp,
+                       highest=px, opened_at=int(time.time()), strategy=strategy, entry_fee=fee_quote,
+                       risk_per_unit=risk_per_unit, context_id=decision_id)
+        self.journal.save_position(pos)
+        self.journal.fill(symbol, "BUY", qty, px, fee_quote, order.client_id, "entry", why)
+        self.journal.x("UPDATE decisions SET outcome='executed' WHERE id=?", (decision_id,))
+        self.journal.event("trade", f"BUY {qty} {symbol} @ {px:,.2f} stop {size.stop:,.2f}"
+                                    + (f" tp {tp:,.2f}" if tp else ""))
+
+    def _exit(self, symbol: str, pos: Position, reason: str, book: OrderBook):
+        m = self.data_ex.market(symbol)
+        b = self.ex.balances().get(m.base)
+        qty = round_down(min(pos.qty, b.free if b else 0.0), m.amount_precision)
+        if qty <= 0:
+            self.journal.event("execution", f"{symbol}: nothing to sell; dropping position", "warning")
+            self.journal.drop_position(symbol)
+            return
+        order = self._execute(symbol, Side.SELL, qty, book)
+        if order.executed_qty <= 0:
+            self.journal.event("execution", f"{symbol}: exit ({reason}) not filled, will retry", "warning")
+            return
+        px = order.avg_price
+        fee_quote = order.executed_quote * (self.ex.taker_fee_rate(symbol) or self.cfg.risk.fee_rate)
+        tid = self.journal.close_trade(pos, px, fee_quote, order.executed_qty, reason)
+        self.journal.fill(symbol, "SELL", order.executed_qty, px, fee_quote, order.client_id, "exit", reason)
+        left = round_down(pos.qty - order.executed_qty, m.amount_precision)
+        if left <= 0 or left * px < max(self.cfg.risk.min_order_quote, m.min_notional):
+            self.journal.drop_position(symbol)
+        else:
+            pos.entry_fee *= left / pos.qty
+            pos.qty = left
+            self.journal.save_position(pos)
+        self.journal.event("trade", f"SELL {order.executed_qty} {symbol} @ {px:,.2f} ({reason}) trade #{tid}")
+
+    def flatten(self, symbol: str | None = None) -> None:
+        for s, p in self.journal.positions().items():
+            if symbol in (None, s):
+                self._exit(s, p, "manual flatten", self.ex.orderbook(s))
+
+    # ======================================================== housekeeping
+    def housekeeping(self) -> None:
+        L = self.cfg.learning
+        if self.signals and self._due("signals_poll", 120):
+            self.signals.poll()
+        if self.signals and self._due("signals_eval", 3600):
+            self.signals.evaluate()
+        if self._due("regime", 3600):
+            self._update_regime()
+        if L.enabled and L.post_mortem and self._due("post_mortem", 300):
+            learning.write_post_mortems(self.journal, self.llm, L.max_lessons)
+        if L.enabled and self.cfg.review.enabled and self._due("counterfactuals", 3600):
+            learning.score_counterfactuals(self.data_ex, self.journal, self.cfg)
+        if L.enabled and self._due("optimize_check", 600) and not (
+                self._opt_thread and self._opt_thread.is_alive()):
+            due = [s for s in self.cfg.symbols
+                   if time.time() - self.journal.get(f"last_optimize:{s}", 0) >= L.optimize_every_hours * 3600]
+            if due:
+                # Runs for minutes: keep it off the loop that watches stops.
+                self._opt_thread = threading.Thread(target=self._optimize_all, args=(due,),
+                                                    daemon=True, name="optimizer")
+                self._opt_thread.start()
+
+    def _optimize_all(self, symbols: list[str]) -> None:
+        for s in symbols:
+            try:
+                self.journal.event("learning", f"{s}: running walk-forward optimisation")
+                learning.optimize(self.data_ex, self.journal, self.cfg, s)
+            except Exception as e:
+                log.exception("optimisation failed")
+                self.journal.event("learning", f"{s}: optimisation failed: {e!r}", "error")
+
+    def _update_regime(self) -> None:
+        """Market-wide context: BTC/USDT daily trend + Toman/USDT move."""
+        now = time.time()
+        try:
+            d = closed_only(self.data_ex.candles("BTCUSDT", "1d", int(now - 260 * 86400), int(now)), "1d", now)
+        except ExchangeError:
+            return
+        if len(d) < 60:
+            return
+        cl = ind.closes(d)
+        e50, e200 = ind.ema(cl, 50)[-1], ind.ema(cl, 200)[-1] if len(cl) >= 200 else None
+        trend = "bull" if e50 and cl[-1] > e50 and (e200 is None or e50 > e200) else \
+                "bear" if e50 and cl[-1] < e50 and (e200 is None or e50 < e200) else "chop"
+        self.journal.set("regime", {"btc_usdt_trend": trend, "btc_close": cl[-1],
+                                    "btc_ema50": round(e50 or 0, 2),
+                                    "btc_ema200": round(e200, 2) if e200 else None, "ts": int(now)})

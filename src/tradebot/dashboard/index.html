@@ -1,0 +1,365 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Trading agent</title>
+<style>
+:root {
+  color-scheme: light;
+  --surface-0: #f6f6f4; --surface-1: #ffffff; --line: #e4e4e0; --grid: #ececea;
+  --text-primary: #191919; --text-secondary: #666666; --text-tertiary: #8a8a86;
+  --series-1: #257de0; --good: #0aac23; --good-text: #006c10; --warning: #fbb315;
+  --serious: #f18a59; --critical: #dc3c3d; --critical-text: #b42f30; --chip: #f0f0ec;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    color-scheme: dark;
+    --surface-0: #111111; --surface-1: #191919; --line: #2c2c2c; --grid: #262626;
+    --text-primary: #efefef; --text-secondary: #9c9c9c; --text-tertiary: #7a7a7a;
+    --series-1: #338ced; --good-text: #4fc463; --critical-text: #eb6263; --chip: #242424;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; background: var(--surface-0); color: var(--text-primary);
+  font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Vazirmatn", sans-serif; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  padding: 16px 24px; border-bottom: 1px solid var(--line); background: var(--surface-1); }
+header h1 { font-size: 16px; margin: 0; font-weight: 600; }
+.pill { font-size: 12px; padding: 2px 10px; border-radius: 999px; background: var(--chip);
+  color: var(--text-secondary); display: inline-flex; gap: 6px; align-items: center; }
+.pill.live { background: var(--critical); color: #fff; font-weight: 600; }
+.pill.warn::before { content: "⚠"; }
+.pill.ok::before { content: "●"; color: var(--good); }
+.updated { margin-left: auto; color: var(--text-tertiary); font-size: 12px; }
+main { padding: 20px 24px 48px; display: grid; gap: 16px; align-items: start; max-width: 1400px; margin: 0 auto;
+  grid-template-columns: repeat(12, 1fr); }
+.card { background: var(--surface-1); border: 1px solid var(--line); border-radius: 10px;
+  padding: 16px; min-width: 0; }
+.card h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+.card .sub { color: var(--text-secondary); font-size: 12px; margin: 0 0 12px; }
+.span-12 { grid-column: span 12; } .span-8 { grid-column: span 8; } .span-6 { grid-column: span 6; }
+.span-4 { grid-column: span 4; } .span-3 { grid-column: span 3; }
+@media (max-width: 1000px) { .span-8, .span-6, .span-4, .span-3 { grid-column: span 12; } }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 16px; }
+.tile .label { color: var(--text-secondary); font-size: 12px; }
+.tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.tile .delta { font-size: 12px; color: var(--text-secondary); font-variant-numeric: tabular-nums; }
+.pos { color: var(--good-text); } .neg { color: var(--critical-text); }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th { text-align: left; font-weight: 500; color: var(--text-secondary); font-size: 12px;
+  border-bottom: 1px solid var(--line); padding: 6px 8px; white-space: nowrap; }
+td { border-bottom: 1px solid var(--grid); padding: 6px 8px; vertical-align: top; }
+td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+tr:last-child td { border-bottom: 0; }
+.scroll { max-height: 360px; overflow: auto; }
+.tag { font-size: 11px; padding: 1px 8px; border-radius: 999px; background: var(--chip);
+  color: var(--text-secondary); white-space: nowrap; }
+.tag.executed::before, .tag.approved::before, .tag.win::before { content: "✓ "; color: var(--good); }
+.tag.vetoed::before, .tag.loss::before { content: "✕ "; color: var(--critical); }
+.tag.blocked::before, .tag.risk_blocked::before { content: "⏸ "; color: var(--serious); }
+.muted { color: var(--text-secondary); }
+.small { font-size: 12px; }
+.chart { position: relative; }
+.chart svg { display: block; width: 100%; height: 240px; }
+.tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--line);
+  border-radius: 8px; padding: 6px 10px; font-size: 12px; box-shadow: 0 4px 16px rgb(0 0 0 / .12);
+  display: none; white-space: nowrap; }
+.tip strong { display: block; font-size: 14px; font-variant-numeric: tabular-nums; }
+.empty { color: var(--text-tertiary); padding: 24px 0; text-align: center; font-size: 13px; }
+.bar { height: 6px; background: var(--grid); border-radius: 3px; overflow: hidden; min-width: 80px; }
+.bar > span { display: block; height: 100%; background: var(--series-1); border-radius: 3px; }
+.lesson { padding: 8px 0; border-bottom: 1px solid var(--grid); }
+.lesson:last-child { border-bottom: 0; }
+details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px; }
+.sym { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; }
+.sym .box { border: 1px solid var(--grid); border-radius: 8px; padding: 10px 12px; }
+.kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 12px; }
+.kv dt { color: var(--text-secondary); } .kv dd { margin: 0; font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Trading agent</h1>
+  <span id="mode" class="pill">–</span>
+  <span id="exch" class="pill">–</span>
+  <span id="review" class="pill">–</span>
+  <span id="kill" class="pill" hidden></span>
+  <span class="updated" id="updated">loading…</span>
+</header>
+<main>
+  <section class="card span-12"><div class="tiles" id="tiles"></div></section>
+
+  <section class="card span-8">
+    <h2>Equity</h2>
+    <p class="sub" id="eqsub">Total account value in quote currency</p>
+    <div class="chart" id="eqchart"><svg role="img" aria-label="Equity over time"></svg><div class="tip"></div></div>
+    <details><summary>Show as table</summary><div class="scroll"><table id="eqtable"></table></div></details>
+  </section>
+
+  <section class="card span-4">
+    <h2>Markets</h2>
+    <p class="sub">Live state per symbol</p>
+    <div class="sym" id="symbols"></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Open positions</h2>
+    <p class="sub">Stops trail upward only; exits are never sent to Claude for approval</p>
+    <table id="positions"></table>
+  </section>
+
+  <section class="card span-6">
+    <h2>Self-improvement: strategy leaderboard</h2>
+    <p class="sub" id="lbsub">Walk-forward test on unseen recent data</p>
+    <div class="scroll"><table id="leaderboard"></table></div>
+  </section>
+
+  <section class="card span-8">
+    <h2>Decisions</h2>
+    <p class="sub">Every entry signal and what happened to it, including Claude's review</p>
+    <div class="scroll"><table id="decisions"></table></div>
+  </section>
+
+  <section class="card span-4">
+    <h2>Self-improvement: Claude's veto calibration</h2>
+    <p class="sub">What vetoed trades would have done if taken</p>
+    <div id="calibration"></div>
+    <h2 style="margin-top:16px">Parameter changes</h2>
+    <div class="scroll" style="max-height:200px"><table id="optimizations"></table></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Self-improvement: lessons learned</h2>
+    <p class="sub">Written by Claude after each closed trade and fed into future reviews</p>
+    <div class="scroll" id="lessons"></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Signal channels</h2>
+    <p class="sub">Reliability = scored hit-rate with a prior (new channels start near 50%)</p>
+    <table id="channels"></table>
+    <details style="margin-top:8px"><summary>Recent channel posts</summary>
+      <div class="scroll"><table id="signals"></table></div></details>
+  </section>
+
+  <section class="card span-6">
+    <h2>Closed trades</h2>
+    <p class="sub">R = profit in units of the initial risk</p>
+    <div class="scroll"><table id="closed"></table></div>
+  </section>
+
+  <section class="card span-6">
+    <h2>Activity log</h2>
+    <p class="sub">Engine, exchange and learning events</p>
+    <div class="scroll"><table id="events"></table></div>
+  </section>
+</main>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const nf0 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 0 });
+const nf2 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 });
+const nf8 = new Intl.NumberFormat("en-US", { maximumFractionDigits: 8 });
+const nfc = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 2 });
+const money = (v) => v == null ? "–" : (Math.abs(v) >= 1000 ? nf0 : nf2).format(v);
+const pct = (v) => v == null ? "–" : (v > 0 ? "+" : "") + nf2.format(v) + "%";
+const t = (ts) => ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
+const signed = (v, f = money) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + f(Math.abs(v));
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v; else if (k === "title") e.title = v; else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k instanceof Node ? k : document.createTextNode(k == null ? "" : String(k)));
+  return e;
+}
+function table(id, headers, rows, empty) {
+  const tb = $(id); tb.replaceChildren();
+  if (!rows.length) { tb.append(el("tr", {}, el("td", { class: "empty", colspan: headers.length }, empty || "Nothing yet"))); return; }
+  tb.append(el("tr", {}, ...headers.map(h => el("th", { class: h.num ? "num" : "" }, h.label ?? h))));
+  for (const r of rows) tb.append(el("tr", {}, ...r.map((c, i) => el("td", { class: headers[i].num ? "num" : "" }, c))));
+}
+const tone = (v, txt) => el("span", { class: v > 0 ? "pos" : v < 0 ? "neg" : "" }, txt);
+const tag = (s) => el("span", { class: "tag " + s }, s.replace("_", " "));
+
+function tiles(s) {
+  const st = s.status, eq = st.equity, sod = st.day_start_equity;
+  const today = eq != null && sod ? eq - sod : null;
+  const wr = s.stats.trades ? s.stats.wins / s.stats.trades * 100 : null;
+  const items = [
+    ["Equity", money(eq), st.quote || ""],
+    ["Today", signed(today), sod ? pct(today / sod * 100) : ""],
+    ["Drawdown from peak", st.drawdown_pct != null ? nf2.format(st.drawdown_pct) + "%" : "–", "peak " + money(st.equity_peak)],
+    ["Realized P&L", signed(s.stats.pnl), s.stats.trades + " closed trades"],
+    ["Win rate", wr == null ? "–" : nf0.format(wr) + "%", "avg R " + (s.stats.avg_r == null ? "–" : nf2.format(s.stats.avg_r))],
+    ["Open positions", String(s.positions.length), "cash " + money(st.quote_balance)],
+  ];
+  $("tiles").replaceChildren(...items.map(([l, v, d], i) => {
+    const valueEl = el("div", { class: "value" }, v);
+    if (i === 1 && today) valueEl.className += today > 0 ? " pos" : " neg";
+    if (i === 3 && s.stats.pnl) valueEl.className += s.stats.pnl > 0 ? " pos" : " neg";
+    return el("div", { class: "tile" }, el("div", { class: "label" }, l), valueEl, el("div", { class: "delta" }, d));
+  }));
+}
+
+function equityChart(points) {
+  const wrap = $("eqchart"), svg = wrap.querySelector("svg"), tip = wrap.querySelector(".tip");
+  svg.replaceChildren();
+  const ns = "http://www.w3.org/2000/svg";
+  const W = svg.clientWidth || 800, H = 240, L = 56, R = 16, T = 12, B = 26;
+  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
+  if (points.length < 2) {
+    const tx = document.createElementNS(ns, "text");
+    tx.setAttribute("x", W / 2); tx.setAttribute("y", H / 2); tx.setAttribute("text-anchor", "middle");
+    tx.setAttribute("fill", "var(--text-tertiary)"); tx.textContent = "Equity history appears after the first ticks";
+    svg.append(tx); return;
+  }
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  let y0 = Math.min(...ys), y1 = Math.max(...ys);
+  const pad = (y1 - y0) * 0.08 || Math.abs(y1) * 0.01 || 1; y0 -= pad; y1 += pad;
+  const x = v => L + (v - xs[0]) / (xs[xs.length - 1] - xs[0] || 1) * (W - L - R);
+  const y = v => T + (1 - (v - y0) / (y1 - y0)) * (H - T - B);
+  const mk = (tag, a) => { const e = document.createElementNS(ns, tag); for (const k in a) e.setAttribute(k, a[k]); svg.append(e); return e; };
+  for (let i = 0; i <= 4; i++) {
+    const v = y0 + (y1 - y0) * i / 4, yy = y(v);
+    mk("line", { x1: L, x2: W - R, y1: yy, y2: yy, stroke: "var(--grid)", "stroke-width": 1 });
+    mk("text", { x: L - 8, y: yy + 4, "text-anchor": "end", fill: "var(--text-tertiary)", "font-size": 11 }).textContent = nfc.format(v);
+  }
+  for (let i = 0; i <= 3; i++) {
+    const v = xs[0] + (xs[xs.length - 1] - xs[0]) * i / 3;
+    mk("text", { x: x(v), y: H - 6, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle", fill: "var(--text-tertiary)", "font-size": 11 }).textContent = t(v);
+  }
+  const d = points.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
+  mk("path", { d, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" });
+  const last = points[points.length - 1];
+  mk("circle", { cx: x(last[0]), cy: y(last[1]), r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2 });
+  const hair = mk("line", { y1: T, y2: H - B, stroke: "var(--text-tertiary)", "stroke-width": 1, visibility: "hidden" });
+  const dot = mk("circle", { r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2, visibility: "hidden" });
+  const hit = mk("rect", { x: L, y: T, width: W - L - R, height: H - T - B, fill: "transparent", tabindex: 0 });
+  const show = (i) => {
+    const p = points[i], px = x(p[0]), py = y(p[1]);
+    hair.setAttribute("x1", px); hair.setAttribute("x2", px); hair.setAttribute("visibility", "visible");
+    dot.setAttribute("cx", px); dot.setAttribute("cy", py); dot.setAttribute("visibility", "visible");
+    tip.replaceChildren(el("strong", {}, money(p[1])), el("span", { class: "muted" }, t(p[0])));
+    tip.style.display = "block";
+    const bw = svg.getBoundingClientRect().width / W;
+    tip.style.left = Math.min(px * bw + 12, wrap.clientWidth - tip.offsetWidth - 4) + "px";
+    tip.style.top = Math.max(py * bw - 40, 0) + "px";
+  };
+  const hide = () => { tip.style.display = "none"; hair.setAttribute("visibility", "hidden"); dot.setAttribute("visibility", "hidden"); };
+  hit.addEventListener("pointermove", (ev) => {
+    const r = svg.getBoundingClientRect(), vx = (ev.clientX - r.left) * W / r.width;
+    let best = 0, bd = Infinity;
+    points.forEach((p, i) => { const dd = Math.abs(x(p[0]) - vx); if (dd < bd) { bd = dd; best = i; } });
+    show(best);
+  });
+  hit.addEventListener("pointerleave", hide);
+  hit.addEventListener("focus", () => show(points.length - 1));
+  hit.addEventListener("blur", hide);
+  table("eqtable", ["Time", { label: "Equity", num: true }], points.slice(-200).reverse().map(p => [t(p[0]), money(p[1])]));
+}
+
+function symbols(st) {
+  const out = [];
+  for (const [sym, s] of Object.entries(st.symbols || {})) {
+    const ind = s.indicators || {}, sig = s.last_signal || {};
+    const kv = el("dl", { class: "kv" });
+    const add = (k, v) => kv.append(el("dt", {}, k), el("dd", {}, v));
+    add("Price", money(s.price)); add("Spread", s.spread_pct != null ? nf2.format(s.spread_pct) + "%" : "–");
+    add("Strategy", s.strategy || "–");
+    add("Last signal", sig.action ? `${sig.action}${sig.reason ? " – " + sig.reason : ""}` : "–");
+    add("RSI / ADX", `${ind.rsi14 ?? "–"} / ${ind.adx14 ?? "–"}`);
+    if (s.stale) add("Data", "⚠ stale");
+    if (s.note) add("Note", s.note);
+    if (s.error) add("Error", "⚠ " + s.error);
+    out.push(el("div", { class: "box" }, el("strong", {}, sym), kv));
+  }
+  if (st.regime) out.push(el("div", { class: "box" }, el("strong", {}, "Market regime"),
+    el("div", { class: "small muted" }, `BTC/USDT daily trend: ${st.regime.btc_usdt_trend}`)));
+  $("symbols").replaceChildren(...(out.length ? out : [el("div", { class: "empty" }, "Engine not running yet")]));
+}
+
+function render(s) {
+  const st = s.status || {};
+  $("mode").textContent = st.mode ? (st.mode === "live" ? "LIVE – real money" : "paper trading") : "not running";
+  $("mode").className = "pill" + (st.mode === "live" ? " live" : "");
+  $("exch").textContent = (st.exchange || "–") + " · " + (st.timeframe || "–");
+  $("review").textContent = st.review ? (st.review.enabled ? "Claude review on" : "Claude review off") : "–";
+  $("review").className = "pill " + (st.review && st.review.enabled ? "ok" : "warn");
+  $("kill").hidden = !st.killed; $("kill").textContent = "kill switch on – no new entries"; $("kill").className = "pill warn";
+  const age = st.ts ? Math.round(Date.now() / 1000 - st.ts) : null;
+  $("updated").textContent = age == null ? "no engine heartbeat yet" : (age > 300 ? `⚠ engine last seen ${t(st.ts)}` : `updated ${age}s ago`);
+  tiles(s);
+  equityChart(s.equity);
+  symbols(st);
+  table("positions", ["Symbol", { label: "Qty", num: true }, { label: "Entry", num: true }, { label: "Stop", num: true },
+    { label: "Target", num: true }, "Strategy", "Opened"],
+    s.positions.map(p => [p.symbol, nf8.format(p.qty), money(p.entry_price), money(p.stop), money(p.take_profit), p.strategy, t(p.opened_at)]),
+    "Flat – no open positions");
+  const lbRows = [], lbs = Object.entries(s.leaderboards);
+  for (const [sym, b] of lbs) for (const r of b.rows.slice(0, 8)) {
+    const name = el("span", {}, r.strategy, r.current ? el("span", { class: "tag", style: "margin-left:6px" }, "current") : "");
+    lbRows.push([sym, name, el("span", { class: "small muted" }, JSON.stringify(r.params)), tone(r.test.total_return_pct, pct(r.test.total_return_pct)),
+      nf2.format(r.test.max_drawdown_pct) + "%", String(r.test.trades), nf2.format(r.test.score),
+      r.wf_efficiency == null ? "–" : nf2.format(r.wf_efficiency)]);
+  }
+  if (lbs.length) $("lbsub").textContent = `Trained on ${lbs[0][1].train_days} days, tested on the next ${lbs[0][1].test_days} unseen days · ${t(lbs[0][1].ts)}`;
+  table("leaderboard", ["Symbol", "Strategy", "Params", { label: "Test return", num: true }, { label: "Max DD", num: true },
+    { label: "Trades", num: true }, { label: "Score", num: true }, { label: "WF eff.", num: true }], lbRows,
+    "Runs after the first optimisation (on start, then every few hours)");
+  table("decisions", ["Time", "Symbol", "Signal", "Outcome", "Claude", "Why"],
+    s.decisions.map(d => {
+      const rv = d.review;
+      const cl = rv ? `${rv.decision} ${nf0.format(rv.confidence * 100)}%` : "–";
+      const why = el("div", { class: "small" }, rv ? rv.reasoning : d.detail || "");
+      if (d.cf_r != null) why.append(el("div", { class: "muted" }, `if taken: ${signed(d.cf_r, nf2.format)}R (${d.cf_exit})`));
+      return [t(d.ts), d.symbol, el("span", { class: "small" }, `${d.strategy}: ${d.reason}`), tag(d.outcome), cl, why];
+    }), "No entry signals yet");
+  const c = s.calibration;
+  $("calibration").replaceChildren(el("dl", { class: "kv" },
+    el("dt", {}, "Vetoes scored"), el("dd", {}, String(c.vetoed_scored)),
+    el("dt", {}, "Avg R if taken"), el("dd", {}, tone(c.vetoed_avg_R_if_taken, signed(c.vetoed_avg_R_if_taken, nf2.format))),
+    el("dt", {}, "Would have won"), el("dd", {}, String(c.vetoed_that_would_have_won)),
+    el("dt", {}, "Approved avg R"), el("dd", {}, tone(c.approved_avg_R, signed(c.approved_avg_R, nf2.format))),
+    el("dt", {}, "Verdict"), el("dd", {}, c.interpretation)));
+  table("optimizations", ["When", "Symbol", "Result"], s.optimizations.map(o => [t(o.ts), o.symbol,
+    el("span", { class: "small" }, o.adopted ? el("span", { class: "tag executed" }, "adopted") : "", " ", o.detail)]), "No optimisation runs yet");
+  const ls = s.lessons.map(l => el("div", { class: "lesson" }, el("div", {}, l.text),
+    el("div", { class: "small muted" }, `${t(l.ts)}${l.trade_id ? " · trade #" + l.trade_id : ""}${l.tags ? " · " + JSON.parse(l.tags).join(", ") : ""}`)));
+  $("lessons").replaceChildren(...(ls.length ? ls : [el("div", { class: "empty" }, "Lessons appear after the first closed trades")]));
+  table("channels", ["Channel", "Reliability", { label: "Win / loss", num: true }, { label: "Avg move", num: true }],
+    Object.entries(s.channels).sort((a, b) => b[1].reliability - a[1].reliability).map(([ch, r]) => {
+      const bar = el("div", { class: "bar", title: nf0.format(r.reliability * 100) + "%" }, el("span", { style: `width:${r.reliability * 100}%` }));
+      return [ch, el("div", {}, el("div", { class: "small" }, nf0.format(r.reliability * 100) + "%"), bar), `${r.wins} / ${r.losses}`, pct(r.avg_return_pct)];
+    }), "No scored channel signals yet");
+  table("signals", ["Time", "Channel", "Call", "Outcome"], s.signals.map(x => [t(x.ts), x.channel,
+    el("span", { class: "small" }, x.is_signal ? `${x.direction} ${x.symbol} – ${x.summary}` : el("span", { class: "muted" }, "not a signal: " + (x.summary || ""))),
+    x.outcome ? tag(x.outcome) : el("span", { class: "muted small" }, x.is_signal ? "pending" : "")]), "No channel posts ingested");
+  table("closed", ["Closed", "Symbol", "Strategy", { label: "Entry", num: true }, { label: "Exit", num: true },
+    { label: "P&L", num: true }, { label: "R", num: true }, "Exit"],
+    s.closed.map(x => [t(x.closed_at), x.symbol, x.strategy, money(x.entry), money(x.exit), tone(x.pnl, signed(x.pnl)),
+      tone(x.r_multiple, signed(x.r_multiple, nf2.format)), x.exit_reason]), "No closed trades yet");
+  table("events", ["Time", "Kind", "Message"], s.events.map(e => [t(e.ts),
+    el("span", { class: "tag" + (e.level === "error" ? " vetoed" : e.level === "warning" ? " blocked" : "") }, e.kind),
+    el("span", { class: "small" }, e.message)]), "Quiet");
+}
+
+let lastState = null;
+async function refresh() {
+  try {
+    const r = await fetch("/api/state", { cache: "no-store" });
+    lastState = await r.json();
+    render(lastState);
+  } catch (e) {
+    $("updated").textContent = "⚠ dashboard cannot reach the bot";
+  }
+}
+refresh();
+setInterval(refresh, 10000);
+window.addEventListener("resize", () => lastState && equityChart(lastState.equity));
+</script>
+</body>
+</html>

@@ -1,0 +1,146 @@
+"""End-to-end engine behaviour on a fake venue + paper fills + scripted Claude."""
+import json
+
+import pytest
+
+from tradebot.config import Config, LearningCfg, ReviewCfg, RiskCfg, SignalsCfg, StrategyCfg
+from tradebot.engine import Engine
+from tradebot.learning import optimize, write_post_mortems
+from tradebot.models import Action, Signal
+from tradebot.signals import SignalService
+from tradebot.signals.sources import FileSource
+
+from conftest import FakeLLM, trend_candles
+
+
+def make_engine(tmp_path, venue, llm, **over):
+    cfg = Config(mode="paper", symbols=["BTCTMN"], timeframe="1h", lookback_bars=300,
+                 data_dir=str(tmp_path), strategy=StrategyCfg("ema_cross", {"trend": 0}),
+                 risk=RiskCfg(min_order_quote=0, max_spread_pct=5, max_order_quote=1e15),
+                 review=ReviewCfg(enabled=True), learning=LearningCfg(enabled=False))
+    for k, v in over.items():
+        setattr(cfg, k, v)
+    cfg.exchange.name = "fake"
+    e = Engine(cfg, live=False)
+    e.llm = llm
+    e.cfg.execution.fill_timeout_seconds = 0
+    return e
+
+
+def force_signal(engine, action):
+    class S:
+        name, warmup = "forced", 10
+
+        def evaluate(self, c):
+            return Signal(action, "forced", f"forced {action.value}")
+
+        def describe(self):
+            return "forced()"
+
+    engine._active_strategy = lambda symbol: S()
+
+
+def _fix_clock(monkeypatch, venue):
+    now = venue.c[-1].ts + 3600 + 5   # just after the last bar closed
+    monkeypatch.setattr("tradebot.engine.time.time", lambda: now)
+    return now
+
+
+def test_buy_approved_then_stop_exit(tmp_path, venue, monkeypatch):
+    _fix_clock(monkeypatch, venue)
+    llm = FakeLLM("approve", 0.9)
+    e = make_engine(tmp_path, venue, llm)
+    force_signal(e, Action.BUY)
+    e.tick()
+    pos = e.journal.positions()["BTCTMN"]
+    assert pos.qty > 0 and pos.stop < pos.entry_price
+    ctx = json.loads(e.journal.rows("SELECT context FROM decisions")[0]["context"])
+    assert ctx["proposed_trade"]["stop"] == pytest.approx(pos.stop)
+    assert "lessons" in ctx and "your_veto_calibration" in ctx
+    # price collapses below the stop -> exit without asking Claude
+    calls = len(llm.calls)
+    venue.now_price = pos.stop * 0.95
+    force_signal(e, Action.HOLD)
+    e.tick()
+    assert "BTCTMN" not in e.journal.positions()
+    t = e.journal.rows("SELECT * FROM closed_trades")[0]
+    assert t["exit_reason"] == "stop" and t["pnl"] < 0
+    assert len(llm.calls) == calls
+    # self-improvement: post-mortem writes a lesson from that trade
+    assert write_post_mortems(e.journal, llm, 10) == 1
+    assert e.journal.active_lessons()[0]["text"] == "keep following the plan"
+
+
+def test_veto_blocks_entry(tmp_path, venue, monkeypatch):
+    _fix_clock(monkeypatch, venue)
+    e = make_engine(tmp_path, venue, FakeLLM("reject", 0.8))
+    force_signal(e, Action.BUY)
+    e.tick()
+    assert not e.journal.positions()
+    assert e.journal.rows("SELECT outcome FROM decisions")[0]["outcome"] == "vetoed"
+
+
+def test_low_confidence_approval_is_a_veto(tmp_path, venue, monkeypatch):
+    _fix_clock(monkeypatch, venue)
+    e = make_engine(tmp_path, venue, FakeLLM("approve", 0.3))
+    force_signal(e, Action.BUY)
+    e.tick()
+    assert not e.journal.positions()
+
+
+def test_kill_switch_and_stale_data_block(tmp_path, venue, monkeypatch):
+    now = _fix_clock(monkeypatch, venue)
+    e = make_engine(tmp_path, venue, FakeLLM())
+    force_signal(e, Action.BUY)
+    e.kill_file.write_text("1")
+    e.tick()
+    assert e.journal.rows("SELECT detail FROM decisions")[0]["detail"] == "kill switch is on"
+    e.kill_file.unlink()
+    # a fresh engine whose newest bar is 10h old (feed stopped) must not enter
+    monkeypatch.setattr("tradebot.engine.time.time", lambda: now + 3600 * 10)
+    e2 = make_engine(tmp_path / "fresh", venue, FakeLLM())
+    force_signal(e2, Action.BUY)
+    e2.tick()
+    assert e2.journal.rows("SELECT detail FROM decisions")[0]["detail"] == "market data is stale"
+    assert any("stale" in ev["message"] for ev in e2.journal.rows("SELECT message FROM events"))
+
+
+def test_evaluates_entries_once_per_closed_bar(tmp_path, venue, monkeypatch):
+    _fix_clock(monkeypatch, venue)
+    llm = FakeLLM("reject")
+    e = make_engine(tmp_path, venue, llm)
+    force_signal(e, Action.BUY)
+    e.tick()
+    e.tick()
+    assert len(e.journal.rows("SELECT * FROM decisions")) == 1
+
+
+def test_channel_signals_ingested_and_scored(tmp_path, venue):
+    inbox = tmp_path / "inbox.jsonl"
+    inbox.write_text(json.dumps({"channel": "@chan", "id": "1", "ts": venue.c[100].ts,
+                                 "text": "خرید بیت کوین"}, ensure_ascii=False) + "\n")
+    from tradebot.journal import Journal
+    j = Journal(tmp_path / "j.db")
+    svc = SignalService(j, [FileSource(str(inbox), tmp_path)], FakeLLM(), venue, "TMN")
+    assert svc.poll() == 1 and svc.poll() == 0           # de-duplicated
+    j.x("UPDATE channel_signals SET price_at_signal=?", (venue.c[100].close,))
+    assert svc.evaluate(now=venue.c[-1].ts) == 1
+    rel = svc.reliability()["@chan"]
+    assert rel["scored"] == 1 and 0.4 < rel["reliability"] < 0.7   # prior keeps one call from dominating
+
+
+def test_walk_forward_optimizer_is_guarded(tmp_path, venue):
+    venue.c = trend_candles(24 * 50, drift=0.0015, amp=0.02)
+    from tradebot.journal import Journal
+    j = Journal(tmp_path / "j.db")
+    cfg = Config(symbols=["BTCTMN"], timeframe="1h", lookback_bars=250, data_dir=str(tmp_path),
+                 learning=LearningCfg(train_days=30, test_days=12),
+                 risk=RiskCfg(min_order_quote=0, max_order_quote=1e15))
+    res = optimize(venue, j, cfg, "BTCTMN", now=venue.c[-1].ts + 3601)
+    assert res["leaderboard"] and any(r["current"] for r in res["leaderboard"])
+    row = j.rows("SELECT * FROM optimizations")
+    if res["adopted"]:
+        assert j.active_params("BTCTMN")["strategy"] == row[0]["strategy"]
+    else:
+        assert j.active_params("BTCTMN") is None
+    assert j.get("leaderboard:BTCTMN")["rows"]

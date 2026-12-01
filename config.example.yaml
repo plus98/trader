@@ -1,0 +1,78 @@
+# Copy to config.yaml and edit. Secrets go in .env, never here.
+#
+# LIVE TRADING needs BOTH:   mode: live   here   AND   `tradebot run --live`
+# Start with `mode: paper` until the dashboard shows results you trust.
+mode: paper
+
+exchange:
+  name: wallex                    # pluggable: add tabdeal / a forex or TSE broker as adapters
+  base_url: https://api.wallex.ir
+  timeout: 15
+
+symbols: [BTCTMN, ETHTMN]         # must share one quote currency (TMN here)
+timeframe: 4h                     # 1m 5m 15m 30m 1h 4h 12h 1d (4h beat 1h after fees in backtests)
+lookback_bars: 400
+poll_seconds: 30                  # how often stops / take-profits are checked
+
+strategy:                         # starting point; self-improvement may replace it (see dashboard)
+  name: donchian_breakout         # ema_cross | rsi_reversion | donchian_breakout | macd_trend | bollinger_reversion | ensemble
+  params: {entry: 20, exit: 10, min_adx: 0}
+
+risk:                             # self-improvement and Claude can NEVER loosen these
+  risk_per_trade_pct: 1.0         # lose at most ~1% of equity if the stop is hit
+  max_position_pct: 25            # at most 25% of equity in one position
+  max_order_quote: 20000000       # HARD cap per order: 20,000,000 Toman. Raise deliberately.
+  min_order_quote: 200000
+  max_daily_loss_pct: 3
+  max_trades_per_day: 6
+  max_consecutive_losses: 4       # then pause until `tradebot resume`
+  stop_atr_mult: 2.0
+  take_profit_r: 2.5              # 0 = rely on trailing stop / strategy exit only
+  trailing_atr_mult: 3.0
+  fee_rate: 0.003                 # paper/backtest (your Wallex TMN taker fee); live reads it from Wallex
+  max_slippage_pct: 0.3
+  max_spread_pct: 0.8
+  drawdown_steps: [[5, 0.75], [10, 0.5], [15, 0.25]]
+  losing_streak_cut_after: 3
+  probation_trades: 5
+  stale_data_bars: 2.5
+
+execution:
+  fill_timeout_seconds: 20
+
+review:                           # Claude reviews every ENTRY (never exits); can only veto
+  enabled: true
+  model: claude-opus-5-5
+  effort: medium
+  min_confidence: 0.6
+  on_error: reject                # if Claude is unreachable: reject (safe) or approve
+
+signals:                          # Iranian signal channels as "expert opinions"
+  enabled: false
+  max_age_hours: 12
+  can_originate: false            # true = a channel with a proven record may propose trades itself
+  min_reliability: 0.55
+  parse_model: claude-opus-5-5
+  sources:
+    - {type: file, path: data/signals_inbox.jsonl}         # works now; `tradebot signals-add`
+    # - {type: telegram, channels: ["@channel_one", "@channel_two"]}   # needs telethon + login
+    # - {type: bale, channels: ["channel_username"]}                    # needs BALE_BOT_TOKEN
+
+learning:                         # self-improvement
+  enabled: true
+  optimize_every_hours: 24
+  train_days: 120
+  test_days: 45
+  min_improvement: 0.10
+  min_test_trades: 5
+  min_wf_efficiency: 0.3
+  post_mortem: true
+  max_lessons: 25
+
+dashboard:                        # read-only; open http://127.0.0.1:8765
+  enabled: true
+  host: 127.0.0.1
+  port: 8765
+
+paper_starting_quote: 100000000   # 100M Toman of play money
+data_dir: data

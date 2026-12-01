@@ -1,0 +1,155 @@
+"""Configuration: YAML file + environment variables (secrets only in env / .env)."""
+from __future__ import annotations
+
+import os
+from dataclasses import asdict, dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+
+@dataclass
+class ExchangeCfg:
+    name: str = "wallex"
+    base_url: str = "https://api.wallex.ir"
+    timeout: float = 15.0
+
+
+@dataclass
+class StrategyCfg:
+    name: str = "ensemble"
+    params: dict = field(default_factory=dict)
+
+
+@dataclass
+class RiskCfg:
+    risk_per_trade_pct: float = 1.0      # % of equity lost if the stop is hit
+    max_position_pct: float = 25.0       # max % of equity in one position
+    max_order_quote: float = 50_000_000  # HARD cap per order in quote currency (e.g. Toman)
+    min_order_quote: float = 200_000     # skip orders smaller than this
+    max_daily_loss_pct: float = 3.0      # stop opening trades for the day after this
+    max_trades_per_day: int = 6
+    max_consecutive_losses: int = 4      # pause entries after N losses in a row
+    stop_atr_mult: float = 2.0
+    take_profit_r: float = 2.5           # take profit at N x initial risk (0 = off)
+    trailing_atr_mult: float = 3.0       # trailing stop distance in ATRs (0 = off)
+    fee_rate: float = 0.003              # used in backtest/paper; live reads the account fee
+    max_slippage_pct: float = 0.3        # limit price offset beyond best price
+    max_spread_pct: float = 0.8          # skip entries when spread is wider
+    # [drawdown %, risk multiplier] steps, measured from the equity peak
+    drawdown_steps: list = field(default_factory=lambda: [[5, 0.75], [10, 0.5], [15, 0.25]])
+    losing_streak_cut_after: int = 3     # halve risk after N losses in a row
+    probation_trades: int = 5            # half risk for the first N trades after a param change
+    stale_data_bars: float = 2.5         # no entries if the newest closed bar is older than this
+
+
+@dataclass
+class ExecutionCfg:
+    fill_timeout_seconds: float = 20.0
+
+
+@dataclass
+class ReviewCfg:
+    enabled: bool = True
+    model: str = "claude-opus-5-5"
+    effort: str = "medium"
+    min_confidence: float = 0.6
+    on_error: str = "reject"             # reject | approve  (what to do if Claude is unreachable)
+
+
+@dataclass
+class SignalsCfg:
+    enabled: bool = False
+    sources: list = field(default_factory=list)  # see config.example.yaml
+    max_age_hours: float = 12.0
+    can_originate: bool = False          # may a trusted channel signal propose a trade by itself?
+    min_reliability: float = 0.55        # channel hit-rate needed to originate
+    parse_model: str = "claude-opus-5-5"
+
+
+@dataclass
+class LearningCfg:
+    enabled: bool = True
+    optimize_every_hours: float = 24.0
+    train_days: int = 60
+    test_days: int = 20
+    min_improvement: float = 0.10        # new params must beat current by this (score units)
+    min_test_trades: int = 5
+    min_wf_efficiency: float = 0.3       # test score / train score; lower = likely overfit
+    post_mortem: bool = True             # Claude writes a lesson after each closed trade
+    max_lessons: int = 25
+
+
+@dataclass
+class DashboardCfg:
+    enabled: bool = True
+    host: str = "127.0.0.1"
+    port: int = 8765
+
+
+@dataclass
+class Config:
+    mode: str = "paper"                  # paper | live
+    exchange: ExchangeCfg = field(default_factory=ExchangeCfg)
+    symbols: list = field(default_factory=lambda: ["BTCTMN"])
+    timeframe: str = "1h"
+    lookback_bars: int = 400
+    poll_seconds: float = 30.0
+    strategy: StrategyCfg = field(default_factory=StrategyCfg)
+    risk: RiskCfg = field(default_factory=RiskCfg)
+    execution: ExecutionCfg = field(default_factory=ExecutionCfg)
+    review: ReviewCfg = field(default_factory=ReviewCfg)
+    signals: SignalsCfg = field(default_factory=SignalsCfg)
+    learning: LearningCfg = field(default_factory=LearningCfg)
+    dashboard: DashboardCfg = field(default_factory=DashboardCfg)
+    paper_starting_quote: float = 100_000_000
+    data_dir: str = "data"
+
+    @property
+    def data_path(self) -> Path:
+        p = Path(self.data_dir) / self.mode
+        p.mkdir(parents=True, exist_ok=True)
+        return p
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+def _build(cls, raw: dict | None):
+    raw = raw or {}
+    kwargs: dict[str, Any] = {}
+    known = {f.name: f for f in fields(cls)}
+    for k, v in raw.items():
+        if k not in known:
+            raise ValueError(f"unknown config key '{k}' in {cls.__name__}")
+        default = known[k].default_factory() if callable(known[k].default_factory) else None  # type: ignore[misc]
+        if is_dataclass(default) and isinstance(v, dict):
+            kwargs[k] = _build(type(default), v)
+        else:
+            kwargs[k] = v
+    return cls(**kwargs)
+
+
+def load_dotenv(path: Path = Path(".env")) -> None:
+    if not path.exists():
+        return
+    for line in path.read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+def load_config(path: str | Path | None) -> Config:
+    load_dotenv()
+    raw = {}
+    if path and Path(path).exists():
+        raw = yaml.safe_load(Path(path).read_text()) or {}
+    cfg = _build(Config, raw)
+    if cfg.mode not in ("paper", "live"):
+        raise ValueError("mode must be 'paper' or 'live'")
+    if cfg.review.on_error not in ("reject", "approve"):
+        raise ValueError("review.on_error must be 'reject' or 'approve'")
+    return cfg
