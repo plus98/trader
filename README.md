@@ -20,7 +20,8 @@ signal channels ─► Claude parser ─► "expert opinions" ──┘         
 ```bash
 uv venv .venv && uv pip install --python .venv/bin/python -e ".[dev]"
 cp config.example.yaml config.yaml      # edit symbols / risk
-cp .env.example .env                    # add ANTHROPIC_API_KEY (and WALLEX_API_KEY for live)
+cp .env.example .env                    # WALLEX_API_KEY for live; ANTHROPIC_API_KEY optional
+claude                                  # log in once if you use your Claude subscription
 
 .venv/bin/tradebot analyze BTCTMN -t 4h
 .venv/bin/tradebot backtest BTCTMN -s all -t 4h -d 365
@@ -31,6 +32,28 @@ cp .env.example .env                    # add ANTHROPIC_API_KEY (and WALLEX_API_
 (Read + Trade permissions only, never Withdrawal), and `tradebot run --live` followed by typing
 `LIVE`. Start with the small `max_order_quote` cap and raise it deliberately.
 
+## Claude: subscription or API
+
+`llm.backend: auto` uses `ANTHROPIC_API_KEY` if it is set, otherwise your **Claude subscription**
+through the Claude Code CLI (`claude -p`, logged in once with `claude`). Either way:
+
+* **Watchers are free.** The Python engine watches prices, stops and strategy signals; no
+  tokens are spent while nothing happens.
+* **Claude runs only on a trigger**: a closed-bar entry signal that already passed the guards
+  and risk sizing. Each trigger is ONE short, tool-less call that must answer in a JSON schema
+  (measured: ~9 s, ~5k input / ~0.7k output tokens). Claude decides; the engine places the
+  order, so the hard caps always apply and a channel post can never talk an agent into trading.
+* **Batched background work**: channel posts are parsed in one call per 15 posts every
+  `signals.poll_minutes`; a lesson is one call per closed trade.
+* **Budget**: `llm.max_calls_per_day` (default 60). Background work stops at 80% so entry
+  reviews always have headroom. Every call is logged and shown on the dashboard.
+* The CLI subprocess runs in an empty sandbox dir with no tools, MCP servers, project settings
+  or session history, and without exchange/messenger secrets in its environment.
+* If Claude is unavailable (subscription usage limit, budget, network), entries follow
+  `review.on_error` (default `reject`); queued channel posts wait for the next poll.
+
+`tradebot review BTCTMN` asks Claude about a hypothetical entry right now (one call).
+
 ## What each part does
 
 | Part | File | Notes |
@@ -38,7 +61,7 @@ cp .env.example .env                    # add ANTHROPIC_API_KEY (and WALLEX_API_
 | Venue adapters | `exchange/` | `wallex.py` (verified against the live public API), `paper.py` (real prices, simulated fills). Registry in `base.py`. |
 | Strategies | `strategies/library.py` | EMA cross, RSI reversion, Donchian breakout, MACD trend, Bollinger reversion, Ensemble vote. Each declares a `param_space` for the optimizer. |
 | Risk | `risk.py` | ATR stops, fixed-fractional sizing, hard order cap, daily loss limit, trade-count limit, losing-streak pause, stepped drawdown de-risking, probation for new params. Stops only move up. |
-| Claude | `llm.py` | Entry review (approve/reject + confidence), channel post parser (Persian aware), post-mortem lessons. JSON-schema outputs, refusal fallbacks on. |
+| Claude | `llm.py` | Backends (subscription CLI / API) behind a metered wrapper with a daily budget. Entry review (approve/reject + confidence), batched channel-post parser (Persian aware), post-mortem lessons. JSON-schema outputs. |
 | Signals | `signals/` | Sources: JSONL inbox (works now), Telegram (Telethon), Bale bot. Each call is scored against real prices; reliability uses a Beta(2,2) prior. |
 | Learning | `learning.py` | The four self-improvement loops (below). |
 | Engine | `engine.py` | The loop. Exits are never sent to Claude. Optimization runs in a background thread. |

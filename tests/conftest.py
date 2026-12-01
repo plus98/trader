@@ -69,13 +69,14 @@ def venue():
 
 
 class FakeLLM:
-    """Stands in for tradebot.llm.LLM; returns scripted JSON."""
+    """Stands in for tradebot.llm.MeteredLLM; returns scripted JSON."""
+    name = "fake"
 
     def __init__(self, decision="approve", confidence=0.9):
         self.decision, self.confidence = decision, confidence
         self.calls: list[tuple[str, str]] = []
 
-    def json_call(self, system, user, schema, max_tokens=16000):
+    def json_call(self, system, user, schema, max_tokens=16000, purpose="other"):
         self.calls.append((system, user))
         props = schema["properties"]
         if "decision" in props:
@@ -84,5 +85,7 @@ class FakeLLM:
         if "lesson" in props:
             return {"problem_type": "none", "scope": "unclear", "lesson": "keep following the plan",
                     "tags": ["process"], "was_good_process": True}
-        return {"is_signal": True, "asset": "BTC", "quote": "TMN", "direction": "long", "entry": 0,
-                "targets": [], "stop": 0, "timeframe": "", "confidence": 0.7, "summary": "buy BTC"}
+        n = user.count("<channel_post index=")
+        return {"items": [{"index": i, "is_signal": True, "asset": "BTC", "quote": "TMN",
+                           "direction": "long", "entry": 0, "targets": [], "stop": 0, "timeframe": "",
+                           "confidence": 0.7, "summary": "buy BTC"} for i in range(n)]}

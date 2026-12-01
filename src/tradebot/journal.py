@@ -32,12 +32,15 @@ CREATE TABLE IF NOT EXISTS channel_signals (
   id INTEGER PRIMARY KEY, ts INTEGER, source TEXT, channel TEXT, message_id TEXT, raw_text TEXT,
   is_signal INTEGER, symbol TEXT, direction TEXT, entry REAL, targets TEXT, stop REAL,
   timeframe TEXT, confidence REAL, summary TEXT,
-  price_at_signal REAL, eval_symbol TEXT, levels_ok INTEGER DEFAULT 0,
+  price_at_signal REAL, eval_symbol TEXT, levels_ok INTEGER DEFAULT 0, parsed INTEGER DEFAULT 1,
   evaluated INTEGER DEFAULT 0, outcome TEXT, return_pct REAL,
   UNIQUE(source, channel, message_id));
 CREATE TABLE IF NOT EXISTS optimizations (
   id INTEGER PRIMARY KEY, ts INTEGER, symbol TEXT, strategy TEXT, old_params TEXT,
   new_params TEXT, old_score REAL, new_score REAL, adopted INTEGER, detail TEXT);
+CREATE TABLE IF NOT EXISTS llm_calls (
+  id INTEGER PRIMARY KEY, ts INTEGER, purpose TEXT, backend TEXT, model TEXT, ok INTEGER,
+  duration_ms INTEGER, input_tokens INTEGER, output_tokens INTEGER, api_equivalent_usd REAL, error TEXT);
 CREATE TABLE IF NOT EXISTS active_params (symbol TEXT PRIMARY KEY, strategy TEXT, params TEXT, since INTEGER);
 """
 
@@ -50,6 +53,17 @@ class Journal:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.executescript(SCHEMA)
+        self._migrate()
+
+    def _migrate(self) -> None:
+        """Add columns introduced after a journal was first created."""
+        added = {"channel_signals": [("parsed", "INTEGER DEFAULT 1")],
+                 "decisions": [("cf_done", "INTEGER DEFAULT 0"), ("cf_r", "REAL"), ("cf_exit", "TEXT")]}
+        for table, cols in added.items():
+            have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
+            for name, decl in cols:
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
 
     # ----------------------------------------------------------------- core
     def x(self, sql: str, args=()) -> sqlite3.Cursor:

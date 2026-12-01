@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+from pathlib import Path
 
 from . import indicators as ind
 from . import learning
@@ -26,7 +27,7 @@ from .config import Config
 from .exchange import Exchange, ExchangeError, PaperExchange, create_exchange
 from .exchange.base import TIMEFRAMES, closed_only
 from .journal import Journal
-from .llm import LLM, LLMError, review_trade
+from .llm import LLMError, make_llm, review_trade
 from .models import Action, OrderBook, Position, Side
 from .risk import RiskManager, round_down
 from .signals import SignalService, build_sources
@@ -63,8 +64,16 @@ class Engine:
                                     cfg.risk.fee_rate, cfg.data_path / "paper_balances.json")
         self.risk = RiskManager(cfg.risk)
         need_llm = cfg.review.enabled or cfg.signals.enabled or cfg.learning.post_mortem
-        self.llm = LLM(cfg.review.model, cfg.review.effort) if need_llm else None
-        self.parse_llm = LLM(cfg.signals.parse_model, "low") if cfg.signals.enabled else None
+        L = cfg.llm
+        llm_kw = dict(journal=self.journal, max_calls_per_day=L.max_calls_per_day, cli_path=L.cli_path,
+                      sandbox=Path(cfg.data_dir) / "claude_sandbox", timeout=L.timeout_seconds)
+        # One short, tool-less Claude call per trigger; the engine (not Claude) places orders.
+        self.llm = make_llm(L.backend, cfg.review.model, cfg.review.effort, **llm_kw) if need_llm else None
+        self.parse_llm = (make_llm(L.backend, cfg.signals.parse_model, "low", **llm_kw)
+                          if cfg.signals.enabled else None)
+        if need_llm and self.llm is None:
+            self.journal.event("review", "no Claude backend found (no ANTHROPIC_API_KEY and no `claude` "
+                                         "CLI) - entries will follow review.on_error", "warning")
         self.signals = None
         if cfg.signals.enabled:
             sources = build_sources(cfg.signals.sources, cfg.data_path)
@@ -139,7 +148,8 @@ class Engine:
             "timeframe": self.cfg.timeframe, "quote": self.quote, "equity": equity,
             "quote_balance": quote_total, "equity_peak": peak, "drawdown_pct": round(drawdown, 2),
             "day_start_equity": sod["equity"], "killed": killed,
-            "review": {"enabled": self.cfg.review.enabled, "model": self.cfg.review.model},
+            "review": {"enabled": self.cfg.review.enabled, "model": self.cfg.review.model,
+                       "backend": self.llm.name if self.llm else None},
             "symbols": status_syms, "regime": self.journal.get("regime"),
         })
 
@@ -269,6 +279,8 @@ class Engine:
         review = None
         if self.cfg.review.enabled:
             try:
+                if self.llm is None:
+                    raise LLMError("no Claude backend available")
                 review = review_trade(self.llm, context)
             except (LLMError, ValueError) as e:
                 review = {"decision": "approve" if self.cfg.review.on_error == "approve" else "reject",
@@ -405,7 +417,7 @@ class Engine:
     # ======================================================== housekeeping
     def housekeeping(self) -> None:
         L = self.cfg.learning
-        if self.signals and self._due("signals_poll", 120):
+        if self.signals and self._due("signals_poll", self.cfg.signals.poll_minutes * 60):
             self.signals.poll()
         if self.signals and self._due("signals_eval", 3600):
             self.signals.evaluate()

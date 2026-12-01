@@ -47,9 +47,16 @@ review:                           # Claude reviews every ENTRY (never exits); ca
   min_confidence: 0.6
   on_error: reject                # if Claude is unreachable: reject (safe) or approve
 
+llm:                              # how Claude is reached
+  backend: auto                   # auto = API key if set, else your subscription via the `claude` CLI
+  max_calls_per_day: 60           # safety valve; entry reviews keep the last 20% for themselves
+  timeout_seconds: 240
+  cli_path: claude
+
 signals:                          # Iranian signal channels as "expert opinions"
   enabled: false
   max_age_hours: 12
+  poll_minutes: 15                # new posts are parsed together in one batched call
   can_originate: false            # true = a channel with a proven record may propose trades itself
   min_reliability: 0.55
   parse_model: claude-opus-5-5

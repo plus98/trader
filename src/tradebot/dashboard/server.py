@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -39,8 +40,15 @@ def snapshot(j: Journal) -> dict:
         w, l = r["w"] or 0, r["l"] or 0
         rel[r["channel"]] = {"reliability": round((w + 2) / (w + l + 4), 3), "wins": w, "losses": l,
                              "scored": r["n"], "avg_return_pct": round(r["avg_ret"] or 0, 2)}
+    day = int(time.time()) - int(time.time()) % 86400
+    usage = j.rows("""SELECT COUNT(*) calls, COALESCE(SUM(ok),0) ok, COALESCE(SUM(input_tokens),0) tin,
+                      COALESCE(SUM(output_tokens),0) tout, COALESCE(SUM(api_equivalent_usd),0) usd
+                      FROM llm_calls WHERE ts>=?""", (day,))[0]
+    usage["by_purpose"] = j.rows("SELECT purpose, COUNT(*) n FROM llm_calls WHERE ts>=? GROUP BY purpose", (day,))
     return {
         "status": status,
+        "llm_today": usage,
+        "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),
         "equity": [[r["ts"], r["equity"]] for r in eq],
         "positions": [p.__dict__ for p in j.positions().values()],
         "stats": {"trades": stats["n"], "pnl": stats["pnl"], "wins": stats["wins"] or 0,

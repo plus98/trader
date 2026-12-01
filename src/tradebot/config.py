@@ -59,10 +59,19 @@ class ReviewCfg:
 
 
 @dataclass
+class LLMCfg:
+    backend: str = "auto"                # auto | subscription (claude CLI) | api (ANTHROPIC_API_KEY)
+    max_calls_per_day: int = 60          # safety valve; reviews keep the last 20% for themselves
+    timeout_seconds: float = 240.0
+    cli_path: str = "claude"
+
+
+@dataclass
 class SignalsCfg:
     enabled: bool = False
     sources: list = field(default_factory=list)  # see config.example.yaml
     max_age_hours: float = 12.0
+    poll_minutes: float = 15.0           # new posts are parsed in one batched Claude call per poll
     can_originate: bool = False          # may a trusted channel signal propose a trade by itself?
     min_reliability: float = 0.55        # channel hit-rate needed to originate
     parse_model: str = "claude-opus-5-5"
@@ -100,6 +109,7 @@ class Config:
     risk: RiskCfg = field(default_factory=RiskCfg)
     execution: ExecutionCfg = field(default_factory=ExecutionCfg)
     review: ReviewCfg = field(default_factory=ReviewCfg)
+    llm: LLMCfg = field(default_factory=LLMCfg)
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
@@ -150,6 +160,8 @@ def load_config(path: str | Path | None) -> Config:
     cfg = _build(Config, raw)
     if cfg.mode not in ("paper", "live"):
         raise ValueError("mode must be 'paper' or 'live'")
+    if cfg.llm.backend not in ("auto", "subscription", "api"):
+        raise ValueError("llm.backend must be auto, subscription or api")
     if cfg.review.on_error not in ("reject", "approve"):
         raise ValueError("review.on_error must be 'reject' or 'approve'")
     return cfg

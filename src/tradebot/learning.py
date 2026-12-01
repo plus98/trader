@@ -27,7 +27,7 @@ from .backtest import run_backtest
 from .config import Config
 from .exchange.base import TIMEFRAMES, Exchange, closed_only
 from .journal import Journal
-from .llm import LLM, LLMError, post_mortem
+from .llm import LLMError, MeteredLLM, post_mortem
 from .strategies import REGISTRY, build
 
 log = logging.getLogger(__name__)
@@ -144,7 +144,7 @@ def optimize(ex: Exchange, journal: Journal, cfg: Config, symbol: str,
 
 
 # ------------------------------------------------------------ post-mortems
-def write_post_mortems(journal: Journal, llm: LLM | None, max_lessons: int) -> int:
+def write_post_mortems(journal: Journal, llm: MeteredLLM | None, max_lessons: int) -> int:
     if not llm:
         return 0
     n = 0

@@ -56,6 +56,7 @@ The agent lives in `src/tradebot/`. Everything goes through the CLI:
 | resume (also clears losing-streak pause) | `tradebot resume` |
 | close positions (paper) | `tradebot flatten` |
 | lessons learned | `tradebot lessons` |
+| Claude's opinion on entering now (1 call) | `tradebot review SYMBOL` |
 | add a channel post by hand | `tradebot signals-add "@channel" "text"` |
 
 ## Defaults
@@ -70,8 +71,10 @@ The agent lives in `src/tradebot/`. Everything goes through the CLI:
 
 ## When data is missing
 - `WALLEX_API_KEY` unset: public commands (markets, analyze, backtest, optimize, paper run) still work.
-- No Claude credentials: reviews fail closed (entries rejected, visible on the dashboard);
-  tell the user to set `ANTHROPIC_API_KEY` in `.env`.
+- Claude backend: `llm.backend: auto` uses `ANTHROPIC_API_KEY` if set, else the subscription via
+  `claude -p`. If neither works, reviews fail closed (entries rejected, visible on the dashboard).
+- Token use: check the dashboard tile "Claude calls today" or the `llm_calls` table; do not
+  raise `llm.max_calls_per_day` without the user asking.
 - "not enough history": shorten `learning.train_days` or use a longer timeframe.
 
 ## Extending (scalability)

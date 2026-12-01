@@ -157,6 +157,46 @@ def cmd_run(a):
         print("stopped")
 
 
+def cmd_review(a):
+    """Ask Claude to review a hypothetical entry on SYMBOL right now (one Claude call)."""
+    cfg = _cfg(a)
+    cfg.mode = "paper"
+    from .engine import Engine
+    from .llm import LLMError, review_trade
+    from .models import Action, Signal
+    eng = Engine(cfg, live=False)
+    if eng.llm is None:
+        sys.exit("no Claude backend: set ANTHROPIC_API_KEY or install/log in to the `claude` CLI")
+    now = time.time()
+    tf_sec = TIMEFRAMES[cfg.timeframe]
+    c = closed_only(eng.ex.candles(a.symbol, cfg.timeframe, int(now - cfg.lookback_bars * tf_sec), int(now)),
+                    cfg.timeframe, now)
+    strat = eng._active_strategy(a.symbol)
+    sig = strat.evaluate(c)
+    if sig.action != Action.BUY:
+        sig = Signal(Action.BUY, strat.name, f"manual review request (strategy says {sig.action.value}: "
+                                             f"{sig.reason or 'no signal'})", 0.0)
+    book, m = eng.ex.orderbook(a.symbol), eng.data_ex.market(a.symbol)
+    equity = cfg.paper_starting_quote
+    size = eng.risk.size_entry(equity=equity, free_quote=equity, price=book.best_ask, atr=ind.atr(c)[-1],
+                               amount_precision=m.amount_precision, fee_rate=cfg.risk.fee_rate)
+    ctx = eng._review_context(a.symbol, strat, sig, "manual", c, ind.snapshot(c), book, m, size,
+                              book.best_ask, {"equity": equity, "drawdown": 0.0}, 1.0, [])
+    try:
+        r = review_trade(eng.llm, ctx)
+    except LLMError as e:
+        sys.exit(f"review failed: {e}")
+    call = eng.journal.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 1")[0]
+    if _out({"review": r, "backend": eng.llm.name, "call": call}, a.json):
+        return
+    print(f"{a.symbol} {cfg.timeframe} via {eng.llm.name}: {r['decision'].upper()} "
+          f"(confidence {r['confidence']:.0%})  [{call['duration_ms']/1000:.1f}s, "
+          f"{call['input_tokens']} in / {call['output_tokens']} out tokens]")
+    print(r["reasoning"])
+    for k in r.get("key_risks", []):
+        print(f"  - {k}")
+
+
 def cmd_dashboard(a):
     cfg = _cfg(a)
     from .dashboard.server import serve
@@ -275,6 +315,8 @@ def main(argv=None):
     sp.add_argument("--live", action="store_true", help="trade real money (needs mode: live in config)")
     sp.add_argument("--yes", action="store_true", help="skip the typed LIVE confirmation")
     sp.add_argument("--no-dashboard", action="store_true")
+    sp = add("review", cmd_review, "ask Claude to review a hypothetical entry now (1 call)")
+    sp.add_argument("symbol")
     add("dashboard", cmd_dashboard, "serve the read-only dashboard for a journal")
     add("status", cmd_status, "positions, P&L, recent decisions, lessons")
     add("balance", cmd_balance, "exchange balances (needs WALLEX_API_KEY)")

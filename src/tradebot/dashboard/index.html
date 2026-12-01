@@ -196,6 +196,9 @@ function tiles(s) {
     ["Realized P&L", signed(s.stats.pnl), s.stats.trades + " closed trades"],
     ["Win rate", wr == null ? "–" : nf0.format(wr) + "%", "avg R " + (s.stats.avg_r == null ? "–" : nf2.format(s.stats.avg_r))],
     ["Open positions", String(s.positions.length), "cash " + money(st.quote_balance)],
+    ["Claude calls today", String(s.llm_today.calls),
+     `${nfc.format(s.llm_today.tin)} in / ${nfc.format(s.llm_today.tout)} out tokens` +
+     (s.llm_today.calls > s.llm_today.ok ? ` · ${s.llm_today.calls - s.llm_today.ok} failed` : "")],
   ];
   $("tiles").replaceChildren(...items.map(([l, v, d], i) => {
     const valueEl = el("div", { class: "value" }, v);
@@ -287,8 +290,10 @@ function render(s) {
   $("mode").textContent = st.mode ? (st.mode === "live" ? "LIVE – real money" : "paper trading") : "not running";
   $("mode").className = "pill" + (st.mode === "live" ? " live" : "");
   $("exch").textContent = (st.exchange || "–") + " · " + (st.timeframe || "–");
-  $("review").textContent = st.review ? (st.review.enabled ? "Claude review on" : "Claude review off") : "–";
-  $("review").className = "pill " + (st.review && st.review.enabled ? "ok" : "warn");
+  const be = st.review && st.review.backend;
+  $("review").textContent = !st.review ? "–" : !st.review.enabled ? "Claude review off"
+    : be ? `Claude review on · ${be === "subscription" ? "subscription" : "API"}` : "Claude unavailable – entries rejected";
+  $("review").className = "pill " + (st.review && st.review.enabled && be ? "ok" : "warn");
   $("kill").hidden = !st.killed; $("kill").textContent = "kill switch on – no new entries"; $("kill").className = "pill warn";
   const age = st.ts ? Math.round(Date.now() / 1000 - st.ts) : null;
   $("updated").textContent = age == null ? "no engine heartbeat yet" : (age > 300 ? `⚠ engine last seen ${t(st.ts)}` : `updated ${age}s ago`);

@@ -11,7 +11,7 @@ import time
 
 from ..exchange.base import Exchange
 from ..journal import Journal
-from ..llm import LLM, LLMError, parse_signal
+from ..llm import LLMError, MeteredLLM, parse_signals
 from .sources import SignalSource
 
 log = logging.getLogger(__name__)
@@ -20,7 +20,7 @@ EVAL_HORIZON_H = 48      # score a call after this long if neither target nor st
 
 
 class SignalService:
-    def __init__(self, journal: Journal, sources: list[SignalSource], llm: LLM | None,
+    def __init__(self, journal: Journal, sources: list[SignalSource], llm: MeteredLLM | None,
                  exchange: Exchange, quote: str):
         self.j = journal
         self.sources = sources
@@ -30,6 +30,8 @@ class SignalService:
 
     # ------------------------------------------------------------- ingest
     def poll(self) -> int:
+        """Store new raw posts, then parse everything pending in batched Claude calls.
+        If Claude is unavailable, posts stay pending and are retried next poll."""
         new = 0
         for src in self.sources:
             try:
@@ -38,34 +40,39 @@ class SignalService:
                 self.j.event("signals", f"{src.kind} fetch failed: {e}", "warning")
                 continue
             for p in posts:
-                if self.j.rows("SELECT 1 FROM channel_signals WHERE source=? AND channel=? AND message_id=?",
-                               (p.source, p.channel, p.message_id)):
-                    continue
-                parsed = self._parse(p.channel, p.text)
-                eval_sym, levels_ok, price = (self._pricing(parsed) if parsed.get("is_signal")
-                                              else (None, False, None))
-                self.j.x("""INSERT OR IGNORE INTO channel_signals(ts,source,channel,message_id,raw_text,
-                    is_signal,symbol,direction,entry,targets,stop,timeframe,confidence,summary,price_at_signal,
-                    eval_symbol,levels_ok) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                         (p.ts, p.source, p.channel, p.message_id, p.text[:4000],
-                          int(bool(parsed.get("is_signal"))), parsed.get("asset", ""),
-                          parsed.get("direction", "neutral"), parsed.get("entry", 0),
-                          json.dumps(parsed.get("targets", [])), parsed.get("stop", 0),
-                          parsed.get("timeframe", ""), parsed.get("confidence", 0),
-                          parsed.get("summary", ""), price, eval_sym, int(levels_ok)))
-                new += 1
+                cur = self.j.x("""INSERT OR IGNORE INTO channel_signals(ts,source,channel,message_id,raw_text,
+                                  is_signal,parsed) VALUES(?,?,?,?,?,0,0)""",
+                               (p.ts, p.source, p.channel, p.message_id, p.text[:4000]))
+                new += cur.rowcount
         if new:
-            self.j.event("signals", f"ingested {new} new channel posts")
+            self.j.event("signals", f"queued {new} new channel posts")
+        self.parse_pending()
         return new
 
-    def _parse(self, channel: str, text: str) -> dict:
+    def parse_pending(self, limit: int = 45) -> int:
         if not self.llm:
-            return {"is_signal": False, "summary": "no parser (Claude disabled)"}
+            return 0
+        rows = self.j.rows("SELECT id, channel, raw_text FROM channel_signals WHERE parsed=0 "
+                           "ORDER BY id LIMIT ?", (limit,))
+        if not rows:
+            return 0
         try:
-            return parse_signal(self.llm, channel, text)
+            parsed = parse_signals(self.llm, [(r["channel"], r["raw_text"]) for r in rows])
         except (LLMError, ValueError) as e:
-            log.warning("signal parse failed: %s", e)
-            return {"is_signal": False, "summary": f"parse failed: {e}"}
+            self.j.event("signals", f"parsing {len(rows)} posts deferred: {e}", "warning")
+            return 0
+        for r, d in zip(rows, parsed):
+            eval_sym, levels_ok, price = (self._pricing(d) if d.get("is_signal") else (None, False, None))
+            self.j.x("""UPDATE channel_signals SET parsed=1, is_signal=?, symbol=?, direction=?, entry=?,
+                        targets=?, stop=?, timeframe=?, confidence=?, summary=?, price_at_signal=?,
+                        eval_symbol=?, levels_ok=? WHERE id=?""",
+                     (int(bool(d.get("is_signal"))), (d.get("asset") or "").upper(),
+                      d.get("direction", "neutral"), d.get("entry", 0), json.dumps(d.get("targets", [])),
+                      d.get("stop", 0), d.get("timeframe", ""), d.get("confidence", 0),
+                      d.get("summary", ""), price, eval_sym, int(levels_ok), r["id"]))
+        self.j.event("signals", f"parsed {len(rows)} channel posts in "
+                                f"{(len(rows) - 1) // 15 + 1} Claude call(s)")
+        return len(rows)
 
     def _pricing(self, parsed: dict) -> tuple[str | None, bool, float | None]:
         """Pick the market to score a call on. Entry/target/stop levels are only usable when
