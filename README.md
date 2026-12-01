@@ -70,6 +70,17 @@ With `portfolio.adopt_holdings: true` the agent manages the whole account, not j
 Wallex's instant-exchange (OTC) desk is *not* used: measured on 2026-12-01 its quotes were
 0.75-1.5% worse than the order book on each side, vs. a 0.30% taker fee on TMN spot pairs.
 
+## Account value in Toman and dollars
+
+The dashboard charts the value of **everything** in the account over time, in Toman (Wallex
+prices) and in US dollars. Dollars use the free-market USD rate from [nerkh.io](https://docs.nerkh.io)
+(`NERKH_API_TOKEN` in `.env`), falling back to Wallex's USDT price before the first rate.
+nerkh.io is limited to **6 calls per rolling 24 h** (`rates.nerkh_max_calls_per_day`), shared by
+all processes through `data/shared.db`; failed calls count, a 460 quota error pauses calls for
+24 h, and one call (`/v2/prices/json/all`) brings ~43 prices: USD/EUR/AED..., 18k gold gram,
+mesghal, Emami/Bahar coins, gold/silver ounce ($), crypto. `tradebot rates` shows the latest
+stored prices without spending a call.
+
 ## Running unattended
 
 ```bash

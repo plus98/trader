@@ -102,6 +102,12 @@ class LearningCfg:
 
 
 @dataclass
+class RatesCfg:
+    nerkh_enabled: bool = True           # uses NERKH_API_TOKEN from .env when present
+    nerkh_max_calls_per_day: int = 6     # hard limit, shared by every process (data/shared.db)
+
+
+@dataclass
 class DashboardCfg:
     enabled: bool = True
     host: str = "127.0.0.1"
@@ -125,6 +131,7 @@ class Config:
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
+    rates: RatesCfg = field(default_factory=RatesCfg)
     paper_starting_quote: float = 100_000_000
     paper_starting_balances: dict = field(default_factory=dict)  # e.g. {BTC: 0.0025, USDT: 7.7, TMN: 6607}
     data_dir: str = "data"

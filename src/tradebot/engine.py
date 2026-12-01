@@ -29,6 +29,7 @@ from .config import Config
 from .exchange import Exchange, ExchangeError, PaperExchange, create_exchange
 from .exchange.base import TIMEFRAMES, closed_only
 from .journal import Journal
+from .marketdata import NerkhClient, shared_store
 from .llm import LLMError, make_llm, review_trade
 from .models import Action, OrderBook, Position, Side
 from .portfolio import estimate_fill, plan_funding, trend_score
@@ -82,6 +83,9 @@ class Engine:
         if cfg.signals.enabled:
             sources = build_sources(cfg.signals.sources, cfg.data_path)
             self.signals = SignalService(self.journal, sources, self.parse_llm, self.data_ex, self.quote)
+        self.shared = shared_store(cfg.data_dir)
+        self.nerkh = (NerkhClient(self.shared, max_calls_per_day=cfg.rates.nerkh_max_calls_per_day)
+                      if cfg.rates.nerkh_enabled else None)
         self.kill_file = cfg.data_path / "KILL"
         self._timers: dict[str, float] = {}
         self._opt_thread: threading.Thread | None = None
@@ -136,7 +140,10 @@ class Engine:
             if fs in markets and fs not in self.cfg.symbols and b and b.total > 0:
                 self._funding_books[fs] = self.ex.orderbook(fs)
                 equity += b.total * (self._funding_books[fs].best_bid or markets[fs].last_price)
-        self.journal.equity_point(equity, quote_total)
+        account, holdings, usdt_tmn = self._account_value(bal, books, markets)
+        self.journal.equity_point(equity, quote_total, account, usdt_tmn)
+        if self._due("holdings", 900):
+            self.journal.holdings_snapshot(holdings)
         peak = max(self.journal.get("equity_peak", equity), equity)
         self.journal.set("equity_peak", peak)
         day = utc_day_start(now)
@@ -165,6 +172,31 @@ class Engine:
                        "backend": self.llm.name if self.llm else None},
             "symbols": status_syms, "regime": self.journal.get("regime"),
         })
+
+    def _account_value(self, bal, books, markets):
+        """Value of EVERYTHING in the account (dust included) in the quote currency."""
+        usdt = markets.get(f"USDT{self.quote}")
+        usdt_px = usdt.last_price if usdt else None
+        total, rows = 0.0, []
+        for asset, b in bal.items():
+            if b.total <= 0:
+                continue
+            if asset == self.quote:
+                px = 1.0
+            else:
+                sym = f"{asset}{self.quote}"
+                book = books.get(sym) or self._funding_books.get(sym)
+                if book and book.best_bid:
+                    px = book.best_bid
+                elif sym in markets:
+                    px = markets[sym].last_price
+                elif f"{asset}USDT" in markets and usdt_px:
+                    px = markets[f"{asset}USDT"].last_price * usdt_px
+                else:
+                    px = 0.0
+            total += b.total * px
+            rows.append((asset, b.total, px, b.total * px))
+        return total, rows, usdt_px
 
     def _reconcile(self, bal) -> None:
         """If a position disappeared on the exchange (closed by hand), stop tracking it."""
@@ -545,6 +577,8 @@ class Engine:
             self.signals.evaluate()
         if self._due("regime", 3600):
             self._update_regime()
+        if self.nerkh and self.nerkh.enabled and self._due("nerkh_check", 300) and self.nerkh.due():
+            self.nerkh.refresh()
         if L.enabled and L.post_mortem and self._due("post_mortem", 300):
             learning.write_post_mortems(self.journal, self.llm, L.max_lessons)
         if L.enabled and self.cfg.review.enabled and self._due("counterfactuals", 3600):

@@ -40,8 +40,8 @@ main { padding: 20px 24px 48px; display: grid; gap: 16px; align-items: start; ma
 .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
 .card .sub { color: var(--text-secondary); font-size: 12px; margin: 0 0 12px; }
 .span-12 { grid-column: span 12; } .span-8 { grid-column: span 8; } .span-6 { grid-column: span 6; }
-.span-4 { grid-column: span 4; } .span-3 { grid-column: span 3; }
-@media (max-width: 1000px) { .span-8, .span-6, .span-4, .span-3 { grid-column: span 12; } }
+.span-5 { grid-column: span 5; } .span-4 { grid-column: span 4; } .span-3 { grid-column: span 3; }
+@media (max-width: 1100px) { .span-8, .span-6, .span-5, .span-4, .span-3 { grid-column: span 12; } }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 16px; }
 .tile .label { color: var(--text-secondary); font-size: 12px; }
 .tile .value { font-size: 26px; font-weight: 600; font-variant-numeric: tabular-nums; margin-top: 2px; }
@@ -91,11 +91,31 @@ details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px
 <main>
   <section class="card span-12"><div class="tiles" id="tiles"></div></section>
 
-  <section class="card span-8">
-    <h2>Equity</h2>
-    <p class="sub" id="eqsub">Total account value in quote currency</p>
-    <div class="chart" id="eqchart"><svg role="img" aria-label="Equity over time"></svg><div class="tip"></div></div>
-    <details><summary>Show as table</summary><div class="scroll"><table id="eqtable"></table></div></details>
+  <section class="card span-6">
+    <h2>Account value in Toman</h2>
+    <p class="sub">Every asset on the exchange, valued at the Wallex price</p>
+    <div class="chart" id="tmnchart"><svg role="img" aria-label="Account value in Toman over time"></svg><div class="tip"></div></div>
+    <details><summary>Show as table</summary><div class="scroll"><table id="tmntable"></table></div></details>
+  </section>
+
+  <section class="card span-6">
+    <h2>Account value in US dollars</h2>
+    <p class="sub" id="usdsub">Converted at the free-market dollar rate</p>
+    <div class="chart" id="usdchart"><svg role="img" aria-label="Account value in US dollars over time"></svg><div class="tip"></div></div>
+    <details><summary>Show as table</summary><div class="scroll"><table id="usdtable"></table></div></details>
+  </section>
+
+  <section class="card span-5">
+    <h2>Holdings</h2>
+    <p class="sub" id="holdsub">What the account holds now</p>
+    <div class="scroll"><table id="holdings"></table></div>
+  </section>
+
+  <section class="card span-3">
+    <h2>Reference prices</h2>
+    <p class="sub" id="ratesub">nerkh.io · refreshed up to 6 times a day</p>
+    <p class="sub small">Prices in Toman unless marked $</p>
+    <table id="rates"></table>
   </section>
 
   <section class="card span-4">
@@ -166,6 +186,7 @@ const nfc = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractio
 const money = (v) => v == null ? "–" : (Math.abs(v) >= 1000 ? nf0 : nf2).format(v);
 const pct = (v) => v == null ? "–" : (v > 0 ? "+" : "") + nf2.format(v) + "%";
 const t = (ts) => ts ? new Date(ts * 1000).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" }) : "–";
+const usd = (v) => v == null ? "–" : "$" + (Math.abs(v) >= 1000 ? nf0 : nf2).format(v);
 const signed = (v, f = money) => v == null ? "–" : (v > 0 ? "+" : v < 0 ? "−" : "") + f(Math.abs(v));
 
 function el(tag, attrs = {}, ...kids) {
@@ -189,8 +210,11 @@ function tiles(s) {
   const st = s.status, eq = st.equity, sod = st.day_start_equity;
   const today = eq != null && sod ? eq - sod : null;
   const wr = s.stats.trades ? s.stats.wins / s.stats.trades * 100 : null;
+  const a = s.account || {}, lastA = (a.points || []).at(-1);
   const items = [
-    ["Equity", money(eq), st.quote || ""],
+    ["Account value", lastA ? money(lastA[1]) : money(eq), "Toman · all assets"],
+    ["In dollars", lastA && lastA[2] != null ? usd(lastA[2]) : "–",
+     a.usd_rate ? `at ${money(a.usd_rate)} Toman per $` : "no dollar rate yet"],
     ["Today", signed(today), sod ? pct(today / sod * 100) : ""],
     ["Drawdown from peak", st.drawdown_pct != null ? nf2.format(st.drawdown_pct) + "%" : "–", "peak " + money(st.equity_peak)],
     ["Realized P&L", signed(s.stats.pnl), s.stats.trades + " closed trades"],
@@ -202,14 +226,14 @@ function tiles(s) {
   ];
   $("tiles").replaceChildren(...items.map(([l, v, d], i) => {
     const valueEl = el("div", { class: "value" }, v);
-    if (i === 1 && today) valueEl.className += today > 0 ? " pos" : " neg";
-    if (i === 3 && s.stats.pnl) valueEl.className += s.stats.pnl > 0 ? " pos" : " neg";
+    if (i === 2 && today) valueEl.className += today > 0 ? " pos" : " neg";
+    if (i === 4 && s.stats.pnl) valueEl.className += s.stats.pnl > 0 ? " pos" : " neg";
     return el("div", { class: "tile" }, el("div", { class: "label" }, l), valueEl, el("div", { class: "delta" }, d));
   }));
 }
 
-function equityChart(points) {
-  const wrap = $("eqchart"), svg = wrap.querySelector("svg"), tip = wrap.querySelector(".tip");
+function lineChart(id, points, fmt, emptyMsg) {
+  const wrap = $(id), svg = wrap.querySelector("svg"), tip = wrap.querySelector(".tip");
   svg.replaceChildren();
   const ns = "http://www.w3.org/2000/svg";
   const W = svg.clientWidth || 800, H = 240, L = 56, R = 16, T = 12, B = 26;
@@ -217,7 +241,7 @@ function equityChart(points) {
   if (points.length < 2) {
     const tx = document.createElementNS(ns, "text");
     tx.setAttribute("x", W / 2); tx.setAttribute("y", H / 2); tx.setAttribute("text-anchor", "middle");
-    tx.setAttribute("fill", "var(--text-tertiary)"); tx.textContent = "Equity history appears after the first ticks";
+    tx.setAttribute("fill", "var(--text-tertiary)"); tx.textContent = emptyMsg;
     svg.append(tx); return;
   }
   const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
@@ -246,7 +270,7 @@ function equityChart(points) {
     const p = points[i], px = x(p[0]), py = y(p[1]);
     hair.setAttribute("x1", px); hair.setAttribute("x2", px); hair.setAttribute("visibility", "visible");
     dot.setAttribute("cx", px); dot.setAttribute("cy", py); dot.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("strong", {}, money(p[1])), el("span", { class: "muted" }, t(p[0])));
+    tip.replaceChildren(el("strong", {}, fmt(p[1])), el("span", { class: "muted" }, t(p[0])));
     tip.style.display = "block";
     const bw = svg.getBoundingClientRect().width / W;
     tip.style.left = Math.min(px * bw + 12, wrap.clientWidth - tip.offsetWidth - 4) + "px";
@@ -262,7 +286,38 @@ function equityChart(points) {
   hit.addEventListener("pointerleave", hide);
   hit.addEventListener("focus", () => show(points.length - 1));
   hit.addEventListener("blur", hide);
-  table("eqtable", ["Time", { label: "Equity", num: true }], points.slice(-200).reverse().map(p => [t(p[0]), money(p[1])]));
+}
+
+function accountCharts(a) {
+  const pts = a.points || [];
+  const tmn = pts.map(p => [p[0], p[1]]), dol = pts.filter(p => p[2] != null).map(p => [p[0], p[2]]);
+  lineChart("tmnchart", tmn, money, "Value history appears after the first ticks");
+  lineChart("usdchart", dol, usd, "Dollar values appear once a USD rate is known");
+  $("usdsub").textContent = "Converted at the " + (a.usd_source || "dollar rate");
+  const rows = pts.slice(-200).reverse();
+  table("tmntable", ["Time", { label: "Toman", num: true }], rows.map(p => [t(p[0]), money(p[1])]));
+  table("usdtable", ["Time", { label: "US dollars", num: true }], rows.filter(p => p[2] != null).map(p => [t(p[0]), usd(p[2])]));
+  const h = a.holdings || [], total = h.reduce((x, r) => x + (r.value || 0), 0);
+  $("holdsub").textContent = a.holdings_ts ? `As of ${t(a.holdings_ts)} · ${h.length} assets` : "Appears after the first holdings snapshot";
+  table("holdings", ["Asset", { label: "Amount", num: true }, { label: "Toman", num: true }, { label: "Dollars", num: true }, "Share"],
+    h.map(r => {
+      const share = total ? r.value / total : 0;
+      const bar = el("div", { class: "bar", title: nf2.format(share * 100) + "%" }, el("span", { style: `width:${Math.max(share * 100, 0.5)}%` }));
+      return [r.asset, nf8.format(r.qty), money(r.value), usd(r.value_usd), el("div", {}, el("div", { class: "small" }, nf2.format(share * 100) + "%"), bar)];
+    }), "No holdings snapshot yet");
+}
+
+const RATE_LABELS = { USD: "US dollar (free market)", EUR: "Euro", AED: "UAE dirham", GOLD18K: "Gold 18k, per gram",
+  MESGHAL: "Gold mesghal", SEKE_EMAMI: "Emami coin", SEKE_BAHAR: "Bahar Azadi coin", OUNCE: "Gold ounce (in $)",
+  OUNCE_SILVER: "Silver ounce (in $)", USDT: "Tether", BTC: "Bitcoin" };
+function ratesCard(r) {
+  if (!r || !r.max_calls) { $("rates").replaceChildren(); return; }
+  $("ratesub").textContent = (r.ts ? `nerkh.io · ${t(r.ts)}` : "nerkh.io · not fetched yet") + ` · ${r.calls_24h}/${r.max_calls} calls in 24h`;
+  table("rates", ["Item", { label: "Price", num: true }, { label: "24h", num: true }],
+    (r.items || []).map(x => [RATE_LABELS[x.symbol] || x.symbol,
+      x.symbol.startsWith("OUNCE") ? usd(x.price) : money(x.price),
+      x.change_24h_pct == null ? "–" : tone(x.change_24h_pct, pct(x.change_24h_pct))]),
+    "Add NERKH_API_TOKEN to .env to see dollar, gold and coin prices");
 }
 
 function symbols(st) {
@@ -298,7 +353,8 @@ function render(s) {
   const age = st.ts ? Math.round(Date.now() / 1000 - st.ts) : null;
   $("updated").textContent = age == null ? "no engine heartbeat yet" : (age > 300 ? `⚠ engine last seen ${t(st.ts)}` : `updated ${age}s ago`);
   tiles(s);
-  equityChart(s.equity);
+  accountCharts(s.account || {});
+  ratesCard(s.rates);
   symbols(st);
   table("positions", ["Symbol", { label: "Qty", num: true }, { label: "Entry", num: true }, { label: "Stop", num: true },
     { label: "Target", num: true }, "Strategy", "Opened"],
@@ -364,7 +420,7 @@ async function refresh() {
 }
 refresh();
 setInterval(refresh, 10000);
-window.addEventListener("resize", () => lastState && equityChart(lastState.equity));
+window.addEventListener("resize", () => lastState && accountCharts(lastState.account || {}));
 </script>
 </body>
 </html>

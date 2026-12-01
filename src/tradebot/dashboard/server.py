@@ -12,18 +12,68 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+import bisect
+
 from .. import learning
 from ..journal import Journal
+from ..marketdata import HEADLINE, usd_rate_series
 
 log = logging.getLogger(__name__)
 INDEX = (Path(__file__).parent / "index.html").read_bytes()
 
 
-def snapshot(j: Journal) -> dict:
-    eq = j.rows("SELECT ts, equity FROM equity ORDER BY ts")
-    if len(eq) > 1500:  # keep the payload small; always keep the newest point
-        step = len(eq) // 1500 + 1
-        eq = eq[::step] + ([eq[-1]] if (len(eq) - 1) % step else [])
+def _downsample(rows: list, n: int = 1500) -> list:
+    if len(rows) <= n:
+        return rows
+    step = len(rows) // n + 1
+    return rows[::step] + ([rows[-1]] if (len(rows) - 1) % step else [])
+
+
+def account_view(j: Journal, shared: Journal | None) -> dict:
+    """Whole-account value over time in Toman and US dollars.
+
+    Dollars use the free-market USD rate from nerkh.io (step-wise: the latest rate known at each
+    moment). Before the first nerkh price, or without a token, Wallex's USDT price is used."""
+    rows = _downsample(j.rows("SELECT ts, COALESCE(account, equity) v, usdt_tmn FROM equity ORDER BY ts"))
+    usd = usd_rate_series(shared) if shared else []
+    usd_ts = [t for t, _ in usd]
+    pts, sources = [], set()
+    for r in rows:
+        i = bisect.bisect_right(usd_ts, r["ts"]) - 1
+        if i >= 0:
+            rate, src = usd[i][1], "nerkh"
+        elif r["usdt_tmn"]:
+            rate, src = r["usdt_tmn"], "usdt"
+        else:
+            rate, src = None, None
+        sources.add(src)
+        pts.append([r["ts"], r["v"], (r["v"] / rate) if rate else None])
+    label = ("free-market USD rate (nerkh.io)" if sources == {"nerkh"} else
+             "Wallex USDT price" if sources <= {"usdt", None} else
+             "Wallex USDT price, then free-market USD (nerkh.io) once available")
+    last_ts = j.rows("SELECT MAX(ts) t FROM holdings")[0]["t"]
+    hold = j.rows("SELECT asset, qty, price, value FROM holdings WHERE ts=? ORDER BY value DESC",
+                  (last_ts,)) if last_ts else []
+    cur_rate = usd[-1][1] if usd else (rows[-1]["usdt_tmn"] if rows and rows[-1]["usdt_tmn"] else None)
+    for h in hold:
+        h["value_usd"] = h["value"] / cur_rate if cur_rate else None
+    return {"points": pts, "usd_source": label, "usd_rate": cur_rate, "holdings": hold,
+            "holdings_ts": last_ts}
+
+
+def rates_view(shared: Journal | None, max_calls: int = 6) -> dict:
+    if not shared:
+        return {}
+    latest = shared.get("nerkh_latest") or {}
+    prices = latest.get("prices", {})
+    calls = shared.rows("SELECT COUNT(*) n FROM api_calls WHERE provider='nerkh' AND ts>?",
+                        (int(time.time()) - 86400,))[0]["n"]
+    return {"ts": latest.get("ts"), "calls_24h": calls, "max_calls": max_calls,
+            "items": [{"symbol": k, **prices[k]} for k in HEADLINE if k in prices]}
+
+
+def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> dict:
+    eq = _downsample(j.rows("SELECT ts, equity FROM equity ORDER BY ts"))
     closed = j.rows("SELECT * FROM closed_trades ORDER BY id DESC LIMIT 50")
     stats = j.rows("""SELECT COUNT(*) n, COALESCE(SUM(pnl),0) pnl, SUM(pnl>0) wins,
                       AVG(r_multiple) avg_r FROM closed_trades""")[0]
@@ -47,6 +97,8 @@ def snapshot(j: Journal) -> dict:
     usage["by_purpose"] = j.rows("SELECT purpose, COUNT(*) n FROM llm_calls WHERE ts>=? GROUP BY purpose", (day,))
     return {
         "status": status,
+        "account": account_view(j, shared),
+        "rates": rates_view(shared, max_calls),
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),
         "equity": [[r["ts"], r["equity"]] for r in eq],
@@ -67,14 +119,14 @@ def snapshot(j: Journal) -> dict:
     }
 
 
-def make_handler(j: Journal):
+def make_handler(j: Journal, shared: Journal | None = None, max_calls: int = 6):
     class H(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             if self.path in ("/", "/index.html"):
                 self._send(200, "text/html; charset=utf-8", INDEX)
             elif self.path == "/api/state":
                 try:
-                    body = json.dumps(snapshot(j), default=str).encode()
+                    body = json.dumps(snapshot(j, shared, max_calls), default=str).encode()
                     self._send(200, "application/json", body)
                 except Exception as e:  # pragma: no cover
                     self._send(500, "application/json", json.dumps({"error": str(e)}).encode())
@@ -96,8 +148,9 @@ def make_handler(j: Journal):
     return H
 
 
-def serve(journal: Journal, host: str = "127.0.0.1", port: int = 8765, background: bool = True):
-    httpd = ThreadingHTTPServer((host, port), make_handler(journal))
+def serve(journal: Journal, host: str = "127.0.0.1", port: int = 8765, background: bool = True,
+          shared: Journal | None = None, max_calls: int = 6):
+    httpd = ThreadingHTTPServer((host, port), make_handler(journal, shared, max_calls))
     log.info("dashboard on http://%s:%d", host, port)
     if background:
         t = threading.Thread(target=httpd.serve_forever, daemon=True, name="dashboard")

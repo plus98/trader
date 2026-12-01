@@ -147,7 +147,8 @@ def cmd_run(a):
     eng = Engine(cfg, live=live)
     if cfg.dashboard.enabled and not a.no_dashboard:
         from .dashboard.server import serve
-        serve(eng.journal, cfg.dashboard.host, cfg.dashboard.port)
+        serve(eng.journal, cfg.dashboard.host, cfg.dashboard.port, shared=eng.shared,
+              max_calls=cfg.rates.nerkh_max_calls_per_day)
         print(f"dashboard: http://{cfg.dashboard.host}:{cfg.dashboard.port}")
     print(f"running ({'LIVE' if live else 'paper'}), journal at {cfg.data_path}. Ctrl+C to stop.")
     try:
@@ -197,12 +198,35 @@ def cmd_review(a):
         print(f"  - {k}")
 
 
+def cmd_rates(a):
+    """Latest stored reference prices; --refresh spends ONE nerkh.io call if the quota allows."""
+    cfg = _cfg(a)
+    from .marketdata import HEADLINE, NerkhClient, shared_store
+    store = shared_store(cfg.data_dir)
+    nk = NerkhClient(store, max_calls_per_day=cfg.rates.nerkh_max_calls_per_day)
+    if a.refresh:
+        if not nk.enabled:
+            sys.exit("NERKH_API_TOKEN is not set in .env")
+        print("refreshed" if nk.refresh() else "not refreshed (quota used or error; see events)")
+    latest = store.get("nerkh_latest") or {}
+    out = {"ts": latest.get("ts"), "calls_last_24h": nk.calls_last_24h(),
+           "max_calls_per_day": nk.max_calls, "prices": {k: latest.get("prices", {}).get(k) for k in HEADLINE}}
+    if not _out(out, a.json):
+        print(f"nerkh.io calls in last 24h: {out['calls_last_24h']}/{nk.max_calls}; "
+              f"last refresh: {time.ctime(out['ts']) if out['ts'] else 'never'}")
+        for k, v in out["prices"].items():
+            if v:
+                print(f"  {k:<14}{v['price']:>18,.2f}   24h {v.get('change_24h_pct')}")
+
+
 def cmd_dashboard(a):
     cfg = _cfg(a)
     from .dashboard.server import serve
+    from .marketdata import shared_store
     j = Journal(cfg.data_path / "journal.db")
     print(f"dashboard ({cfg.mode} journal): http://{cfg.dashboard.host}:{cfg.dashboard.port}")
-    serve(j, cfg.dashboard.host, cfg.dashboard.port, background=False)
+    serve(j, cfg.dashboard.host, cfg.dashboard.port, background=False, shared=shared_store(cfg.data_dir),
+          max_calls=cfg.rates.nerkh_max_calls_per_day)
 
 
 def cmd_status(a):
@@ -317,6 +341,8 @@ def main(argv=None):
     sp.add_argument("--no-dashboard", action="store_true")
     sp = add("review", cmd_review, "ask Claude to review a hypothetical entry now (1 call)")
     sp.add_argument("symbol")
+    sp = add("rates", cmd_rates, "free-market USD, gold, coins (nerkh.io; max 6 calls/day)")
+    sp.add_argument("--refresh", action="store_true", help="spend one nerkh.io call now (quota permitting)")
     add("dashboard", cmd_dashboard, "serve the read-only dashboard for a journal")
     add("status", cmd_status, "positions, P&L, recent decisions, lessons")
     add("balance", cmd_balance, "exchange balances (needs WALLEX_API_KEY)")

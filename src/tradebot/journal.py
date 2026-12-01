@@ -24,7 +24,14 @@ CREATE TABLE IF NOT EXISTS decisions (
   id INTEGER PRIMARY KEY, ts INTEGER, symbol TEXT, strategy TEXT, action TEXT, reason TEXT,
   outcome TEXT, detail TEXT, review TEXT, context TEXT,
   cf_done INTEGER DEFAULT 0, cf_r REAL, cf_exit TEXT);
-CREATE TABLE IF NOT EXISTS equity (ts INTEGER PRIMARY KEY, equity REAL, quote REAL);
+CREATE TABLE IF NOT EXISTS equity (ts INTEGER PRIMARY KEY, equity REAL, quote REAL,
+  account REAL, usdt_tmn REAL);
+CREATE TABLE IF NOT EXISTS holdings (ts INTEGER, asset TEXT, qty REAL, price REAL, value REAL,
+  PRIMARY KEY (ts, asset));
+CREATE TABLE IF NOT EXISTS api_calls (id INTEGER PRIMARY KEY, ts INTEGER, provider TEXT, ok INTEGER, status INTEGER);
+CREATE TABLE IF NOT EXISTS fx_rates (ts INTEGER, source TEXT, symbol TEXT, grp TEXT, price REAL,
+  change_24h_pct REAL, src_update TEXT);
+CREATE INDEX IF NOT EXISTS fx_rates_sym ON fx_rates(symbol, ts);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY, ts INTEGER, level TEXT, kind TEXT, message TEXT);
 CREATE TABLE IF NOT EXISTS lessons (
   id INTEGER PRIMARY KEY, ts INTEGER, trade_id INTEGER, text TEXT, tags TEXT, active INTEGER DEFAULT 1);
@@ -58,6 +65,7 @@ class Journal:
     def _migrate(self) -> None:
         """Add columns introduced after a journal was first created."""
         added = {"channel_signals": [("parsed", "INTEGER DEFAULT 1")],
+                 "equity": [("account", "REAL"), ("usdt_tmn", "REAL")],
                  "decisions": [("cf_done", "INTEGER DEFAULT 0"), ("cf_r", "REAL"), ("cf_exit", "TEXT")]}
         for table, cols in added.items():
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -139,9 +147,16 @@ class Journal:
                       json.dumps(context) if context is not None else None))
         return cur.lastrowid
 
-    def equity_point(self, equity: float, quote: float) -> None:
-        self.x("INSERT OR REPLACE INTO equity(ts,equity,quote) VALUES(?,?,?)",
-               (int(time.time()), equity, quote))
+    def equity_point(self, equity: float, quote: float, account: float | None = None,
+                     usdt_tmn: float | None = None) -> None:
+        self.x("INSERT OR REPLACE INTO equity(ts,equity,quote,account,usdt_tmn) VALUES(?,?,?,?,?)",
+               (int(time.time()), equity, quote, account, usdt_tmn))
+
+    def holdings_snapshot(self, rows: list[tuple[str, float, float, float]]) -> None:
+        ts = int(time.time())
+        for asset, qty, price, value in rows:
+            self.x("INSERT OR REPLACE INTO holdings(ts,asset,qty,price,value) VALUES(?,?,?,?,?)",
+                   (ts, asset, qty, price, value))
 
     # -------------------------------------------------------------- lessons
     def active_lessons(self, limit: int = 25) -> list[dict]:
