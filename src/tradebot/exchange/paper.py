@@ -44,6 +44,9 @@ class PaperExchange(Exchange):
     def is_market_open(self, symbol: str, now: float) -> bool:
         return self.data.is_market_open(symbol, now)
 
+    def market_stats(self):
+        return self.data.market_stats()
+
     def balances(self) -> dict[str, Balance]:
         return {a: Balance(a, v) for a, v in self._bal.items()}
 

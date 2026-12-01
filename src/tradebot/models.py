@@ -53,6 +53,31 @@ class MarketInfo:
     price_band_pct: float | None = None  # daily limit up/down, e.g. TSE (None = no band)
 
 
+@dataclass(frozen=True)
+class MarketStats:
+    """One market's live top-of-book and 24h stats, from a single bulk call for ALL markets."""
+    symbol: str
+    bid: float
+    ask: float
+    last: float
+    bid_qty: float
+    ask_qty: float
+    quote_volume_24h: float
+    change_24h: float
+    min_notional: float = 0.0
+
+    @property
+    def spread_pct(self) -> float | None:
+        if self.bid <= 0 or self.ask <= 0:
+            return None
+        return (self.ask - self.bid) / ((self.ask + self.bid) / 2) * 100
+
+    def book(self) -> "OrderBook":
+        """A one-level book - fine for prices and display, NOT for sizing an order."""
+        return OrderBook(bids=[(self.bid, self.bid_qty)] if self.bid > 0 else [],
+                         asks=[(self.ask, self.ask_qty)] if self.ask > 0 else [])
+
+
 @dataclass
 class Balance:
     asset: str

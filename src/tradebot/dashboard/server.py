@@ -115,6 +115,7 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
         "status": status,
         "account": account_view(j, shared),
         "macro": macro_view(j),
+        "universe": j.get("universe"),
         "rates": rates_view(shared, max_calls),
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),

@@ -119,9 +119,12 @@ details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px
   </section>
 
   <section class="card span-4">
-    <h2>Markets</h2>
-    <p class="sub">Live state per symbol</p>
-    <div class="sym" id="symbols"></div>
+    <h2>Market scanner</h2>
+    <p class="sub" id="scansub">Every market is tracked; only liquid ones can be traded</p>
+    <div class="scroll" style="max-height:420px"><table id="scanner"></table></div>
+    <details style="margin-top:8px"><summary>All tracked markets by volume</summary>
+      <div class="scroll" style="max-height:300px"><table id="universe"></table></div></details>
+    <p class="small muted" id="regime"></p>
   </section>
 
   <section class="card span-6">
@@ -330,24 +333,27 @@ function ratesCard(r) {
     "Add NERKH_API_TOKEN to .env to see dollar, gold and coin prices");
 }
 
-function symbols(st) {
-  const out = [];
-  for (const [sym, s] of Object.entries(st.symbols || {})) {
-    const ind = s.indicators || {}, sig = s.last_signal || {};
-    const kv = el("dl", { class: "kv" });
-    const add = (k, v) => kv.append(el("dt", {}, k), el("dd", {}, v));
-    add("Price", money(s.price)); add("Spread", s.spread_pct != null ? nf2.format(s.spread_pct) + "%" : "–");
-    add("Strategy", s.strategy || "–");
-    add("Last signal", sig.action ? `${sig.action}${sig.reason ? " – " + sig.reason : ""}` : "–");
-    add("RSI / ADX", `${ind.rsi14 ?? "–"} / ${ind.adx14 ?? "–"}`);
-    if (s.stale) add("Data", "⚠ stale");
-    if (s.note) add("Note", s.note);
-    if (s.error) add("Error", "⚠ " + s.error);
-    out.push(el("div", { class: "box" }, el("strong", {}, sym), kv));
-  }
-  if (st.regime) out.push(el("div", { class: "box" }, el("strong", {}, "Market regime"),
-    el("div", { class: "small muted" }, `BTC/USDT daily trend: ${st.regime.btc_usdt_trend}`)));
-  $("symbols").replaceChildren(...(out.length ? out : [el("div", { class: "empty" }, "Engine not running yet")]));
+function symbols(st, uni) {
+  const u = st.universe || {};
+  $("scansub").textContent = u.tracked ? `${u.tracked} markets tracked · ${u.eligible} liquid enough to trade · ` +
+    `${Object.keys(st.symbols || {}).length} watched for entries` : "Live state per symbol";
+  const rows = Object.entries(st.symbols || {}).sort((a, b) => (b[1].trend_score ?? -9) - (a[1].trend_score ?? -9));
+  table("scanner", ["Market", { label: "Price", num: true }, { label: "Spread", num: true }, { label: "Trend", num: true }, "Signal"],
+    rows.map(([sym, x]) => {
+      const sig = x.last_signal || {};
+      const name = el("span", {}, sym, x.position ? el("span", { class: "tag executed", style: "margin-left:6px" }, "held") : "",
+        (u.core || []).includes(sym) ? "" : el("span", { class: "tag", style: "margin-left:6px" }, "scan"));
+      const note = x.error ? "⚠ " + x.error : x.stale ? "⚠ stale data" : x.note || (sig.action ? sig.action + (sig.reason ? " – " + sig.reason : "") : "–");
+      return [name, money(x.price), x.spread_pct != null ? nf2.format(x.spread_pct) + "%" : "–",
+        x.trend_score == null ? "–" : tone(x.trend_score, (x.trend_score > 0 ? "+" : "") + nf2.format(x.trend_score * 100) + "%"),
+        el("span", { class: "small" }, note)];
+    }), "Engine not running yet");
+  table("universe", ["Market", { label: "24h volume", num: true }, { label: "Spread", num: true }, "Tradable"],
+    ((uni && uni.rows) || []).map(r => [r.symbol, nfc.format(r.volume_24h), r.spread_pct == null ? "–" : nf2.format(r.spread_pct) + "%",
+      r.eligible ? el("span", { class: "tag executed" }, "yes") : el("span", { class: "muted small" }, "too thin / wide")]),
+    "Appears after the first scan");
+  $("regime").textContent = st.regime ? `BTC/USDT daily trend: ${st.regime.btc_usdt_trend}` +
+    (st.regime.usdt_premium_vs_nobitex_pct != null ? ` · USDT here vs Nobitex: ${nf2.format(st.regime.usdt_premium_vs_nobitex_pct)}%` : "") : "";
 }
 
 function render(s) {
@@ -366,7 +372,7 @@ function render(s) {
   accountCharts(s.account || {});
   ratesCard(s.rates);
   macroCard(s.macro);
-  symbols(st);
+  symbols(st, s.universe);
   table("positions", ["Symbol", { label: "Qty", num: true }, { label: "Entry", num: true }, { label: "Stop", num: true },
     { label: "Target", num: true }, "Strategy", "Opened"],
     s.positions.map(p => [p.symbol, nf8.format(p.qty), money(p.entry_price), money(p.stop), money(p.take_profit), p.strategy, t(p.opened_at)]),

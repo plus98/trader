@@ -176,7 +176,7 @@ def score_counterfactuals(ex: Exchange, journal: Journal, cfg: Config, horizon_b
     now = now or time.time()
     tf = TIMEFRAMES[cfg.timeframe]
     n = 0
-    for d in journal.rows("""SELECT * FROM decisions WHERE outcome='vetoed' AND cf_done=0
+    for d in journal.rows("""SELECT * FROM decisions WHERE outcome IN ('vetoed','not_selected') AND cf_done=0
                              AND ts < ?""", (int(now - horizon_bars * tf),)):
         ctx = json.loads(d["context"] or "{}")
         plan = ctx.get("proposed_trade", {})
@@ -211,7 +211,10 @@ def calibration(journal: Journal) -> dict:
     v = journal.rows("SELECT COUNT(*) n, AVG(cf_r) avg_r, SUM(cf_r>0) would_win FROM decisions "
                      "WHERE outcome='vetoed' AND cf_done=1 AND cf_r IS NOT NULL")[0]
     a = journal.rows("SELECT COUNT(*) n, AVG(r_multiple) avg_r, SUM(pnl>0) wins FROM closed_trades")[0]
+    ns = journal.rows("SELECT COUNT(*) n, AVG(cf_r) avg_r FROM decisions "
+                      "WHERE outcome='not_selected' AND cf_done=1 AND cf_r IS NOT NULL")[0]
     return {
+        "not_selected_scored": ns["n"], "not_selected_avg_R_if_taken": round(ns["avg_r"] or 0, 3),
         "vetoed_scored": v["n"], "vetoed_avg_R_if_taken": round(v["avg_r"] or 0, 3),
         "vetoed_that_would_have_won": v["would_win"] or 0,
         "approved_closed": a["n"], "approved_avg_R": round(a["avg_r"] or 0, 3),

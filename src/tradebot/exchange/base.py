@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 
-from ..models import Balance, Candle, MarketInfo, Order, OrderBook, Side
+from ..models import Balance, Candle, MarketInfo, MarketStats, Order, OrderBook, Side
 
 # Timeframe -> seconds
 TIMEFRAMES = {
@@ -55,6 +55,11 @@ class Exchange(ABC):
 
     def taker_fee_rate(self, symbol: str) -> float | None:
         """Account-specific taker fee if the venue exposes it."""
+        return None
+
+    def market_stats(self) -> dict[str, MarketStats] | None:
+        """Top-of-book + 24h stats for every market in one call, if the venue offers it.
+        None = not supported (the engine then fetches order books one by one)."""
         return None
 
     def is_market_open(self, symbol: str, now: float) -> bool:

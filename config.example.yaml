@@ -57,6 +57,14 @@ portfolio:                        # manage coins already in the account
   max_capital_pct: 100
   min_volume_24h_quote: 100000000
 
+universe:                         # scan ALL markets (one bulk call); trade only liquid ones
+  enabled: true
+  min_volume_24h_quote: 5000000000
+  max_spread_pct: 0.5
+  max_symbols: 25
+  max_entries_per_bar: 3
+  rescan_minutes: 60
+
 llm:                              # how Claude is reached
   backend: auto                   # auto = API key if set, else your subscription via the `claude` CLI
   max_calls_per_day: 60           # safety valve; entry reviews keep the last 20% for themselves

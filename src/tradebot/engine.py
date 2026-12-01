@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -102,6 +103,8 @@ class Engine:
         self._snaps: dict[str, dict] = {}        # latest indicator snapshot per symbol
         self._funding_books: dict[str, OrderBook] = {}
         self._candle_cache: dict[str, tuple[float, list]] = {}  # symbol -> (fetched_at, closed bars)
+        self._stats: dict = {}
+        self._universe: list[str] = list(self.journal.get("universe_prev", []) or [])
         self.stop_event = threading.Event()
 
     # ================================================================ loop
@@ -136,22 +139,32 @@ class Engine:
         now = time.time()
         killed = self.kill_file.exists()
         bal = self.ex.balances()
-        books = {s: self.ex.orderbook(s) for s in self.cfg.symbols}
         markets = self.data_ex.markets()
-        quote_total = bal[self.quote].total if self.quote in bal else 0.0
-        equity = quote_total
-        for s in self.cfg.symbols:
-            b = bal.get(markets[s].base)
-            if b and b.total > 0:
-                equity += b.total * (books[s].best_bid or markets[s].last_price)
+        try:
+            stats = self.data_ex.market_stats()
+        except ExchangeError as e:
+            self.journal.event("exchange", f"bulk market stats failed: {e}", "warning")
+            stats = None
+        self._stats = stats or {}
+        if stats and self.cfg.universe.enabled and self._due("universe", self.cfg.universe.rescan_minutes * 60):
+            self._rescan_universe(stats, markets)
+        positions = self.journal.positions()
+        active = [s for s in dict.fromkeys([*positions, *self.cfg.symbols, *self._universe]) if s in markets]
+        books: dict[str, OrderBook] = {}
+        for s in active:
+            if s in positions or s not in self._stats:
+                books[s] = self.ex.orderbook(s)          # open positions: real depth for stop checks
+            else:
+                books[s] = self._stats[s].book()          # flat coins: one bulk call covers them all
         self._funding_books = {}
         for a in self.cfg.portfolio.funding_assets:
             fs = f"{a}{self.quote}"
             b = bal.get(a)
-            if fs in markets and fs not in self.cfg.symbols and b and b.total > 0:
-                self._funding_books[fs] = self.ex.orderbook(fs)
-                equity += b.total * (self._funding_books[fs].best_bid or markets[fs].last_price)
+            if fs in markets and fs not in books and b and b.total > 0:
+                self._funding_books[fs] = self._stats[fs].book() if fs in self._stats else self.ex.orderbook(fs)
+        quote_total = bal[self.quote].total if self.quote in bal else 0.0
         account, holdings, usdt_tmn = self._account_value(bal, books, markets)
+        equity = account
         self.journal.equity_point(equity, quote_total, account, usdt_tmn)
         if self._due("holdings", 900):
             self.journal.holdings_snapshot(holdings)
@@ -166,14 +179,17 @@ class Engine:
         self._reconcile(bal)
 
         ctx = {"now": now, "equity": equity, "free_quote": bal[self.quote].free if self.quote in bal else 0.0,
-               "drawdown": drawdown, "sod_equity": sod["equity"], "killed": killed, "balances": bal}
+               "drawdown": drawdown, "sod_equity": sod["equity"], "killed": killed, "balances": bal,
+               "candidates": []}
         status_syms = {}
-        for s in self.cfg.symbols:
+        for s in active:
             try:
                 status_syms[s] = self._process_symbol(s, books[s], ctx)
             except ExchangeError as e:
                 self.journal.event("exchange", f"{s}: {e}", "error")
                 status_syms[s] = {"error": str(e)}
+        if ctx["candidates"]:
+            self._select_and_enter(ctx)
         self.journal.set("status", {
             "ts": int(now), "mode": "live" if self.live else "paper", "exchange": self.cfg.exchange.name,
             "timeframe": self.cfg.timeframe, "quote": self.quote, "equity": equity,
@@ -182,7 +198,34 @@ class Engine:
             "review": {"enabled": self.cfg.review.enabled, "model": self.cfg.review.model,
                        "backend": self.llm.name if self.llm else None},
             "symbols": status_syms, "regime": self.journal.get("regime"),
+            "universe": {"tracked": len([k for k in self._stats if k.endswith(self.quote)]),
+                         "eligible": len(self._universe), "core": list(self.cfg.symbols)},
         })
+
+    def _rescan_universe(self, stats, markets) -> None:
+        """Every market is tracked through the bulk call; only liquid ones are eligible to trade."""
+        U = self.cfg.universe
+        rows = []
+        for sym, st in stats.items():
+            m = markets.get(sym)
+            if not m or m.quote != self.quote or m.base in U.exclude:
+                continue
+            ok = st.quote_volume_24h >= U.min_volume_24h_quote and (st.spread_pct or 99) <= U.max_spread_pct
+            rows.append({"symbol": sym, "volume_24h": st.quote_volume_24h, "spread_pct": st.spread_pct,
+                         "change_24h": st.change_24h, "eligible": ok})
+        rows.sort(key=lambda r: r["volume_24h"], reverse=True)
+        self._universe = [r["symbol"] for r in rows if r["eligible"]][:U.max_symbols]
+        self.journal.set("universe", {"ts": int(time.time()), "tracked": len(rows),
+                                      "eligible": self._universe, "rows": rows[:60],
+                                      "rules": {"min_volume_24h": U.min_volume_24h_quote,
+                                                "max_spread_pct": U.max_spread_pct}})
+        prev = set(self.journal.get("universe_prev", []))
+        added, removed = set(self._universe) - prev, prev - set(self._universe)
+        if added or removed:
+            self.journal.event("universe", f"{len(rows)} markets tracked, {len(self._universe)} liquid enough"
+                                           + (f"; added {sorted(added)}" if added else "")
+                                           + (f"; dropped {sorted(removed)}" if removed else ""))
+        self.journal.set("universe_prev", self._universe)
 
     def _account_value(self, bal, books, markets):
         """Value of EVERYTHING in the account (dust included) in the quote currency."""
@@ -232,9 +275,17 @@ class Engine:
             next_close = (bars[-1].ts + 2 * tf_sec) if bars else 0
             if now < next_close + 20 and now - fetched_at < 900:
                 return bars
-        bars = closed_only(self.ex.candles(symbol, self.cfg.timeframe,
-                                           int(now - self.cfg.lookback_bars * tf_sec), int(now)),
-                           self.cfg.timeframe, now)
+        if cached and cached[1]:
+            # incremental: only the bars since the last one we have (re-fetch that one too)
+            old_bars = cached[1]
+            fresh = self.ex.candles(symbol, self.cfg.timeframe, old_bars[-1].ts, int(now))
+            merged = {b.ts: b for b in old_bars}
+            merged.update({b.ts: b for b in fresh})
+            bars = [merged[k] for k in sorted(merged)][-self.cfg.lookback_bars:]
+        else:
+            bars = self.ex.candles(symbol, self.cfg.timeframe,
+                                   int(now - self.cfg.lookback_bars * tf_sec), int(now))
+        bars = closed_only(bars, self.cfg.timeframe, now)
         self._candle_cache[symbol] = (now, bars)
         return bars
 
@@ -310,6 +361,42 @@ class Engine:
         if sig.action != Action.BUY:
             return st
 
+        ctx["candidates"].append({"symbol": symbol, "strat": strat, "sig": sig, "origin": origin,
+                                  "candles": candles, "snap": snap, "atr": atr_now, "m": m, "last": last,
+                                  "stale": stale, "rank": self._rank(symbol, sig, snap)})
+        st["candidate"] = True
+        return st
+
+    def _rank(self, symbol, sig, snap) -> float:
+        """Higher = better entry candidate: trend strength, then signal strength, then liquidity."""
+        vol = self._stats[symbol].quote_volume_24h if symbol in self._stats else 0.0
+        return round(trend_score(snap) + 0.05 * sig.strength + 0.01 * math.log10(1 + vol / 1e9), 5)
+
+    def _select_and_enter(self, ctx) -> None:
+        """Only the best-ranked signals of this candle go through review and execution; the rest
+        are recorded so their outcome can be scored (does the ranking pick winners?)."""
+        cands = sorted(ctx["candidates"], key=lambda c: c["rank"], reverse=True)
+        n = self.cfg.universe.max_entries_per_bar
+        for i, c in enumerate(cands):
+            if i < n:
+                try:
+                    self._try_entry(c, ctx)
+                except ExchangeError as ex:
+                    self.journal.event("exchange", f"{c['symbol']}: entry failed: {ex}", "error")
+                continue
+            entry = c["last"].close
+            stop = entry - self.cfg.risk.stop_atr_mult * c["atr"]
+            tp = entry + self.cfg.risk.take_profit_r * (entry - stop) if self.cfg.risk.take_profit_r > 0 else None
+            self.journal.decision(c["symbol"], c["strat"].name, "BUY", c["sig"].reason, "not_selected",
+                                  f"ranked {i + 1} of {len(cands)} (rank {c['rank']})",
+                                  context={"proposed_trade": {"entry_price": entry, "stop": stop,
+                                                              "take_profit": tp}, "rank": c["rank"]})
+
+    def _try_entry(self, c, ctx) -> None:
+        symbol, strat, sig, origin = c["symbol"], c["strat"], c["sig"], c["origin"]
+        candles, snap, atr_now, m, last, stale = c["candles"], c["snap"], c["atr"], c["m"], c["last"], c["stale"]
+        now = ctx["now"]
+        book = self.ex.orderbook(symbol)   # real depth before any sizing / slippage decision
         # -------- guards
         cons_losses = self.journal.consecutive_losses()
         block = None
@@ -334,7 +421,7 @@ class Engine:
                 consecutive_losses=cons_losses)
         if block:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "blocked", block)
-            return st
+            return
 
         # -------- sizing
         fee_rate = self.ex.taker_fee_rate(symbol) or self.cfg.risk.fee_rate
@@ -360,17 +447,17 @@ class Engine:
                                             fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
         if not size.ok:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked", size.reason)
-            return st
+            return
         if len(self.journal.positions()) >= self.cfg.risk.max_open_positions and not any(
                 l.kind == "rotation" for l in plan.legs):
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "blocked",
                                   f"{self.cfg.risk.max_open_positions} positions already open")
-            return st
+            return
         _, slip, filled = estimate_fill(book, Side.BUY, size.qty)
         if filled < 0.999 or slip > self.cfg.risk.max_slippage_pct:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked",
                                   f"order book too thin: est. slippage {slip:.2f}%, fillable {filled:.0%}")
-            return st
+            return
 
         context = self._review_context(symbol, strat, sig, origin, candles, snap, book, m, size,
                                        entry_px, ctx, mult, mult_why)
@@ -392,13 +479,13 @@ class Engine:
             if review["decision"] != "approve" or review["confidence"] < self.cfg.review.min_confidence:
                 self.journal.decision(symbol, strat.name, "BUY", sig.reason, "vetoed",
                                       review.get("reasoning", ""), review, context)
-                return st
+                return
 
         did = self.journal.decision(symbol, strat.name, "BUY", sig.reason, "approved", size.reason,
                                     review, context)
         self._fund(plan)
         self._enter(symbol, size, self.ex.orderbook(symbol), strat.name, did, sig.reason)
-        return st
+        return
 
     # ============================================================ portfolio
     def _maybe_adopt(self, symbol, m, book, bal, atr_now) -> Position | None:
@@ -622,7 +709,7 @@ class Engine:
             self.nerkh.refresh()
         if L.enabled and L.post_mortem and self._due("post_mortem", 300):
             learning.write_post_mortems(self.journal, self.llm, L.max_lessons)
-        if L.enabled and self.cfg.review.enabled and self._due("counterfactuals", 3600):
+        if L.enabled and self._due("counterfactuals", 3600):
             learning.score_counterfactuals(self.data_ex, self.journal, self.cfg)
         if L.enabled and self._due("optimize_check", 600) and not (
                 self._opt_thread and self._opt_thread.is_alive()):

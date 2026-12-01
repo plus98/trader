@@ -20,7 +20,7 @@ from decimal import ROUND_DOWN, ROUND_UP, Decimal
 
 import httpx
 
-from ..models import Balance, Candle, MarketInfo, Order, OrderBook, Side
+from ..models import Balance, Candle, MarketInfo, MarketStats, Order, OrderBook, Side
 from .base import TIMEFRAMES, Exchange, ExchangeError, aggregate, register
 
 log = logging.getLogger(__name__)
@@ -138,6 +138,22 @@ class WallexExchange(Exchange):
             cur = chunk_end + 1
         out = [bars[k] for k in sorted(bars)]
         return aggregate(out, tf_sec) if tf_sec != base_sec else out
+
+    def market_stats(self) -> dict[str, MarketStats] | None:
+        """GET /v1/markets: bid/ask/24h stats for all ~370 markets in one request."""
+        r = self._request("GET", "/v1/markets")["result"]["symbols"]
+        out = {}
+        for sym, v in r.items():
+            st = v.get("stats") or {}
+
+            def f(key, src=st):
+                try:
+                    return float(src.get(key) or 0)
+                except (TypeError, ValueError):
+                    return 0.0
+            out[sym] = MarketStats(sym, f("bidPrice"), f("askPrice"), f("lastPrice"), f("bidVolume"),
+                                   f("askVolume"), f("24h_quoteVolume"), f("24h_ch"), f("minNotional", v))
+        return out
 
     def orderbook(self, symbol: str) -> OrderBook:
         r = self._request("GET", "/v1/depth", params={"symbol": symbol})["result"]

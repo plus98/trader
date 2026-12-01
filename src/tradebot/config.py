@@ -71,6 +71,18 @@ class PortfolioCfg:
 
 
 @dataclass
+class UniverseCfg:
+    """Scan every market; trade only the liquid ones. ``symbols`` stay as the always-managed core."""
+    enabled: bool = True
+    min_volume_24h_quote: float = 5e9    # 5B Toman/day (~$17k) - below this, spread+fees eat the edge
+    max_spread_pct: float = 0.5
+    max_symbols: int = 25                # most liquid eligible markets considered for entries
+    max_entries_per_bar: int = 3         # best-ranked BUY signals that go to review per candle
+    rescan_minutes: float = 60
+    exclude: list = field(default_factory=lambda: ["USDT", "USDC", "DAI", "TUSD", "BUSD", "FDUSD"])
+
+
+@dataclass
 class LLMCfg:
     backend: str = "auto"                # auto | subscription (claude CLI) | api (ANTHROPIC_API_KEY)
     max_calls_per_day: int = 60          # safety valve; reviews keep the last 20% for themselves
@@ -133,6 +145,7 @@ class Config:
     review: ReviewCfg = field(default_factory=ReviewCfg)
     llm: LLMCfg = field(default_factory=LLMCfg)
     portfolio: PortfolioCfg = field(default_factory=PortfolioCfg)
+    universe: UniverseCfg = field(default_factory=UniverseCfg)
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
