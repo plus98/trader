@@ -9,7 +9,7 @@
   color-scheme: light;
   --surface-0: #f6f6f4; --surface-1: #ffffff; --line: #e4e4e0; --grid: #ececea;
   --text-primary: #191919; --text-secondary: #666666; --text-tertiary: #8a8a86;
-  --series-1: #257de0; --series-2: #f47230; --good: #0aac23; --good-text: #006c10; --warning: #fbb315;
+  --series-1: #257de0; --series-2: #f47230; --series-3: #00b894; --good: #0aac23; --good-text: #006c10; --warning: #fbb315;
   --serious: #f18a59; --critical: #dc3c3d; --critical-text: #b42f30; --chip: #f0f0ec;
 }
 @media (prefers-color-scheme: dark) {
@@ -17,7 +17,7 @@
     color-scheme: dark;
     --surface-0: #111111; --surface-1: #191919; --line: #2c2c2c; --grid: #262626;
     --text-primary: #efefef; --text-secondary: #9c9c9c; --text-tertiary: #7a7a7a;
-    --series-1: #338ced; --series-2: #e76624; --good-text: #4fc463; --critical-text: #eb6263; --chip: #242424;
+    --series-1: #338ced; --series-2: #e76624; --series-3: #00a888; --good-text: #4fc463; --critical-text: #eb6263; --chip: #242424;
   }
 }
 * { box-sizing: border-box; }
@@ -62,6 +62,12 @@ tr:last-child td { border-bottom: 0; }
 .muted { color: var(--text-secondary); }
 .small { font-size: 12px; }
 .chart { position: relative; }
+.legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); margin: 0 0 4px; }
+.legend span::before { content: ""; display: inline-block; width: 14px; height: 2px; margin: 0 6px 3px 0;
+  vertical-align: middle; background: var(--k); border-radius: 1px; }
+.tip .row { display: flex; gap: 8px; align-items: center; font-variant-numeric: tabular-nums; }
+.tip .row i { width: 12px; height: 2px; background: var(--k); display: inline-block; }
+.state-on::before { content: "▲ "; color: var(--good); } .state-off::before { content: "▼ "; color: var(--critical); }
 .chart svg { display: block; width: 100%; height: 240px; }
 .tip { position: absolute; pointer-events: none; background: var(--surface-1); border: 1px solid var(--line);
   border-radius: 8px; padding: 6px 10px; font-size: 12px; box-shadow: 0 4px 16px rgb(0 0 0 / .12);
@@ -101,8 +107,22 @@ details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px
   <section class="card span-6">
     <h2>Account value in US dollars</h2>
     <p class="sub" id="usdsub">Converted at the free-market dollar rate</p>
+    <div class="legend" id="usdchart-legend"></div>
     <div class="chart" id="usdchart"><svg role="img" aria-label="Account value in US dollars over time"></svg><div class="tip"></div></div>
     <details><summary>Show as table</summary><div class="scroll"><table id="usdtable"></table></div></details>
+  </section>
+
+  <section class="card span-8">
+    <h2>Core: hold BTC and gold only while their daily trend is up</h2>
+    <p class="sub" id="coresub">Rule: buy when the daily close is 2% above the 100-day average, sell when 2% below; the rest stays in USDT</p>
+    <table id="core"></table>
+    <p class="small muted" id="corenote"></p>
+  </section>
+
+  <section class="card span-4">
+    <h2>Market context</h2>
+    <p class="sub" id="ctxsub">Free public feeds, refreshed hourly; shown to Claude in every review</p>
+    <table id="context"></table>
   </section>
 
   <section class="card span-5">
@@ -245,7 +265,7 @@ function tiles(s) {
   }));
 }
 
-function lineChart(id, points, fmt, emptyMsg) {
+function lineChart(id, points, fmt, emptyMsg, extras = []) {
   const wrap = $(id), svg = wrap.querySelector("svg"), tip = wrap.querySelector(".tip");
   svg.replaceChildren();
   const ns = "http://www.w3.org/2000/svg";
@@ -257,7 +277,8 @@ function lineChart(id, points, fmt, emptyMsg) {
     tx.setAttribute("fill", "var(--text-tertiary)"); tx.textContent = emptyMsg;
     svg.append(tx); return;
   }
-  const xs = points.map(p => p[0]), ys = points.map(p => p[1]);
+  const series = extras.filter(e => e.points && e.points.length > 1);
+  const xs = points.map(p => p[0]), ys = points.map(p => p[1]).concat(...series.map(e => e.points.map(p => p[1])));
   let y0 = Math.min(...ys), y1 = Math.max(...ys);
   const pad = (y1 - y0) * 0.08 || Math.abs(y1) * 0.01 || 1; y0 -= pad; y1 += pad;
   const x = v => L + (v - xs[0]) / (xs[xs.length - 1] - xs[0] || 1) * (W - L - R);
@@ -272,8 +293,13 @@ function lineChart(id, points, fmt, emptyMsg) {
     const v = xs[0] + (xs[xs.length - 1] - xs[0]) * i / 3;
     mk("text", { x: x(v), y: H - 6, "text-anchor": i === 0 ? "start" : i === 3 ? "end" : "middle", fill: "var(--text-tertiary)", "font-size": 11 }).textContent = t(v);
   }
-  const d = points.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
-  mk("path", { d, fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" });
+  const pathOf = pts => pts.map((p, i) => (i ? "L" : "M") + x(p[0]).toFixed(1) + " " + y(p[1]).toFixed(1)).join("");
+  for (const e of series)
+    mk("path", { d: pathOf(e.points), fill: "none", stroke: e.color, "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" });
+  mk("path", { d: pathOf(points), fill: "none", stroke: "var(--series-1)", "stroke-width": 2, "stroke-linejoin": "round", "stroke-linecap": "round" });
+  const leg = $(id + "-legend");
+  if (leg) leg.replaceChildren(...(series.length ? [{ label: "This account", color: "var(--series-1)" }, ...series] : [])
+    .map(e => el("span", { style: `--k:${e.color}` }, e.label)));
   const last = points[points.length - 1];
   mk("circle", { cx: x(last[0]), cy: y(last[1]), r: 4, fill: "var(--series-1)", stroke: "var(--surface-1)", "stroke-width": 2 });
   const hair = mk("line", { y1: T, y2: H - B, stroke: "var(--text-tertiary)", "stroke-width": 1, visibility: "hidden" });
@@ -283,7 +309,10 @@ function lineChart(id, points, fmt, emptyMsg) {
     const p = points[i], px = x(p[0]), py = y(p[1]);
     hair.setAttribute("x1", px); hair.setAttribute("x2", px); hair.setAttribute("visibility", "visible");
     dot.setAttribute("cx", px); dot.setAttribute("cy", py); dot.setAttribute("visibility", "visible");
-    tip.replaceChildren(el("strong", {}, fmt(p[1])), el("span", { class: "muted" }, t(p[0])));
+    const near = (pts, ts) => pts.reduce((b, q) => Math.abs(q[0] - ts) < Math.abs(b[0] - ts) ? q : b, pts[0]);
+    const extraRows = series.filter(e => e.points[0][0] <= p[0]).map(e =>
+      el("div", { class: "row", style: `--k:${e.color}` }, el("i"), el("strong", {}, fmt(near(e.points, p[0])[1])), el("span", { class: "muted" }, e.label)));
+    tip.replaceChildren(el("strong", {}, fmt(p[1])), ...extraRows, el("span", { class: "muted" }, t(p[0])));
     tip.style.display = "block";
     const bw = svg.getBoundingClientRect().width / W;
     tip.style.left = Math.min(px * bw + 12, wrap.clientWidth - tip.offsetWidth - 4) + "px";
@@ -305,7 +334,10 @@ function accountCharts(a) {
   const pts = a.points || [];
   const tmn = pts.map(p => [p[0], p[1]]), dol = pts.filter(p => p[2] != null).map(p => [p[0], p[2]]);
   lineChart("tmnchart", tmn, money, "Value history appears after the first ticks");
-  lineChart("usdchart", dol, usd, "Dollar values appear once a USD rate is known");
+  const b = a.benchmarks || {};
+  lineChart("usdchart", dol, usd, "Dollar values appear once a USD rate is known", [
+    { points: b.hold_btc || [], color: "var(--series-2)", label: "If it had just held BTC" },
+    { points: b.hold_usdt || [], color: "var(--series-3)", label: "If it had just held USDT" }]);
   $("usdsub").textContent = "Converted at the " + (a.usd_source || "dollar rate");
   const rows = pts.slice(-200).reverse();
   table("tmntable", ["Time", { label: "Toman", num: true }], rows.map(p => [t(p[0]), money(p[1])]));
@@ -318,6 +350,35 @@ function accountCharts(a) {
       const bar = el("div", { class: "bar", title: nf2.format(share * 100) + "%" }, el("span", { style: `width:${Math.max(share * 100, 0.5)}%` }));
       return [r.asset, nf8.format(r.qty), money(r.value), usd(r.value_usd), el("div", {}, el("div", { class: "small" }, nf2.format(share * 100) + "%"), bar)];
     }), "No holdings snapshot yet");
+}
+
+function coreCard(st) {
+  const c = st.core, syms = Object.entries(st.symbols || {}).filter(([, x]) => x.core);
+  if (!syms.length) { $("core").replaceChildren(el("tr", {}, el("td", { class: "empty" }, "Core allocation is not enabled"))); return; }
+  const eq = (c && c.equity) || st.equity || 0, vals = (c && (c.values_after || c.current_values)) || {};
+  table("core", ["Asset", { label: "Daily close", num: true }, { label: "100-day avg", num: true }, { label: "Distance", num: true },
+    "Trend", { label: "Target", num: true }, { label: "Now", num: true }, "Turns on above / off below"],
+    syms.map(([sym, x]) => { const k = x.core;
+      return [sym, nf2.format(k.close), nf2.format(k.sma), tone(k.distance_pct, pct(k.distance_pct)),
+        el("span", { class: k.state ? "state-on" : "state-off" }, (k.state ? "ON" : "OFF") + (k.locked ? " (locked after stop)" : "")),
+        nf0.format(k.target_weight * 100) + "%", eq ? nf0.format((vals[sym] || 0) / eq * 100) + "%" : "–",
+        el("span", { class: "small muted" }, `${nf2.format(k.on_above)} / ${nf2.format(k.off_below)}`)]; }));
+  const orders = (c && c.orders) || [];
+  $("corenote").textContent = !c ? "Waiting for the first daily close" :
+    (c.dry_run ? "DRY RUN: orders are logged, not placed. " : "") +
+    (orders.length ? "Last rebalance: " + orders.map(o => `${o.side} ${usd(o.value)} of ${o.symbol} (${o.reason})`).join("; ") : "No rebalance needed at the last close") +
+    (c.pending ? " · unfinished, retrying every 5 min" : "") + ` · checked ${t(c.ts)}`;
+}
+
+function contextCard(cx) {
+  const it = (cx && cx.items) || {};
+  const rows = [];
+  if (it.fear_greed) rows.push(["Crypto Fear & Greed", `${it.fear_greed.value} – ${it.fear_greed.label}`]);
+  if (it.btc_funding_pct_8h != null) rows.push(["BTC funding rate (8h)", pct(it.btc_funding_pct_8h)]);
+  if (it.wallex_vs_binance_pct != null) rows.push(["Wallex BTC vs Binance", pct(it.wallex_vs_binance_pct)]);
+  if (it.wallex_vs_nobitex_pct != null) rows.push(["Wallex BTC vs Nobitex", pct(it.wallex_vs_nobitex_pct)]);
+  $("ctxsub").textContent = cx && cx.ts ? `Updated ${t(cx.ts)} · shown to Claude in every review` : "Free public feeds, refreshed hourly";
+  table("context", ["Feed", { label: "Now", num: true }], rows, "Appears after the first hourly refresh");
 }
 
 const RATE_LABELS = { USD: "US dollar (free market)", EUR: "Euro", AED: "UAE dirham", GOLD18K: "Gold 18k, per gram",
@@ -342,7 +403,8 @@ function symbols(st, uni) {
     rows.map(([sym, x]) => {
       const sig = x.last_signal || {};
       const name = el("span", {}, sym, x.position ? el("span", { class: "tag executed", style: "margin-left:6px" }, "held") : "",
-        (u.core || []).includes(sym) ? "" : el("span", { class: "tag", style: "margin-left:6px" }, "scan"));
+        x.core ? el("span", { class: "tag", style: "margin-left:6px" }, "core")
+          : (u.core || []).includes(sym) ? "" : el("span", { class: "tag", style: "margin-left:6px" }, "scan"));
       const note = x.error ? "⚠ " + x.error : x.stale ? "⚠ stale data" : x.note || (sig.action ? sig.action + (sig.reason ? " – " + sig.reason : "") : "–");
       return [name, money(x.price), x.spread_pct != null ? nf2.format(x.spread_pct) + "%" : "–",
         x.trend_score == null ? "–" : tone(x.trend_score, (x.trend_score > 0 ? "+" : "") + nf2.format(x.trend_score * 100) + "%"),
@@ -371,6 +433,8 @@ function render(s) {
   tiles(s);
   accountCharts(s.account || {});
   ratesCard(s.rates);
+  coreCard(st);
+  contextCard(s.context);
   macroCard(s.macro);
   symbols(st, s.universe);
   table("positions", ["Symbol", { label: "Qty", num: true }, { label: "Entry", num: true }, { label: "Stop", num: true },
@@ -402,6 +466,7 @@ function render(s) {
     el("dt", {}, "Avg R if taken"), el("dd", {}, tone(c.vetoed_avg_R_if_taken, signed(c.vetoed_avg_R_if_taken, nf2.format))),
     el("dt", {}, "Would have won"), el("dd", {}, String(c.vetoed_that_would_have_won)),
     el("dt", {}, "Approved avg R"), el("dd", {}, tone(c.approved_avg_R, signed(c.approved_avg_R, nf2.format))),
+    el("dt", {}, "Unselected signals, avg R if taken"), el("dd", {}, c.not_selected_scored ? tone(c.not_selected_avg_R_if_taken, signed(c.not_selected_avg_R_if_taken, nf2.format)) : "–"),
     el("dt", {}, "Verdict"), el("dd", {}, c.interpretation)));
   table("optimizations", ["When", "Symbol", "Result"], s.optimizations.map(o => [t(o.ts), o.symbol,
     el("span", { class: "small" }, o.adopted ? el("span", { class: "tag executed" }, "adopted") : "", " ", o.detail)]), "No optimisation runs yet");

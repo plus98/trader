@@ -31,35 +31,52 @@ def _downsample(rows: list, n: int = 1500) -> list:
 
 
 def account_view(j: Journal, shared: Journal | None) -> dict:
-    """Whole-account value over time in Toman and US dollars.
+    """Whole-account value over time in Toman and US dollars, continuous across a change of the
+    account's own currency (old rows are in Toman, rows after the switch in USDT).
 
     Dollars use the free-market USD rate from nerkh.io (step-wise: the latest rate known at each
-    moment). Before the first nerkh price, or without a token, Wallex's USDT price is used."""
-    rows = _downsample(j.rows("SELECT ts, COALESCE(account, equity) v, usdt_tmn FROM equity ORDER BY ts"))
+    moment). Before the first nerkh price, or without a token, Wallex's USDT price is used.
+    Benchmarks (hold BTC / hold USDT from the recorded start) are scaled the same way."""
+    rows = _downsample(j.rows("SELECT ts, COALESCE(account, equity) v, usdt_tmn, unit, btc_usdt "
+                              "FROM equity ORDER BY ts"))
     usd = usd_rate_series(shared) if shared else []
     usd_ts = [t for t, _ in usd]
-    pts, sources = [], set()
+    bench = j.get("bench_start") or {}
+    pts, sources, hold_btc, hold_usdt = [], set(), [], []
     for r in rows:
-        i = bisect.bisect_right(usd_ts, r["ts"]) - 1
-        if i >= 0:
-            rate, src = usd[i][1], "nerkh"
-        elif r["usdt_tmn"]:
-            rate, src = r["usdt_tmn"], "usdt"
+        if r["unit"] == "USDT":
+            usdt_v = r["v"]
+            tmn = r["v"] * r["usdt_tmn"] if r["usdt_tmn"] else None
         else:
-            rate, src = None, None
+            tmn = r["v"]
+            usdt_v = r["v"] / r["usdt_tmn"] if r["usdt_tmn"] else None
+        i = bisect.bisect_right(usd_ts, r["ts"]) - 1
+        if i >= 0 and tmn is not None:
+            dollars, src = tmn / usd[i][1], "nerkh"
+        else:
+            dollars, src = usdt_v, ("usdt" if usdt_v is not None else None)
         sources.add(src)
-        pts.append([r["ts"], r["v"], (r["v"] / rate) if rate else None])
+        pts.append([r["ts"], tmn, dollars])
+        if bench and r["ts"] >= bench["ts"] and usdt_v and dollars:
+            k = dollars / usdt_v                       # same conversion the account gets
+            hold_usdt.append([r["ts"], bench["equity_usdt"] * k])
+            if r["btc_usdt"]:
+                hold_btc.append([r["ts"], bench["equity_usdt"] * r["btc_usdt"] / bench["btc_usdt"] * k])
     label = ("free-market USD rate (nerkh.io)" if sources == {"nerkh"} else
              "Wallex USDT price" if sources <= {"usdt", None} else
              "Wallex USDT price, then free-market USD (nerkh.io) once available")
     last_ts = j.rows("SELECT MAX(ts) t FROM holdings")[0]["t"]
     hold = j.rows("SELECT asset, qty, price, value FROM holdings WHERE ts=? ORDER BY value DESC",
                   (last_ts,)) if last_ts else []
-    cur_rate = usd[-1][1] if usd else (rows[-1]["usdt_tmn"] if rows and rows[-1]["usdt_tmn"] else None)
-    for h in hold:
+    last = rows[-1] if rows else None
+    cur_rate = usd[-1][1] if usd else (last["usdt_tmn"] if last and last["usdt_tmn"] else None)
+    for h in hold:   # holdings are stored in the account currency of that moment
+        if last and last["unit"] == "USDT" and last["usdt_tmn"]:
+            h["value"] = h["value"] * last["usdt_tmn"]
         h["value_usd"] = h["value"] / cur_rate if cur_rate else None
     return {"points": pts, "usd_source": label, "usd_rate": cur_rate, "holdings": hold,
-            "holdings_ts": last_ts}
+            "holdings_ts": last_ts, "benchmarks": {"start": bench.get("ts"), "hold_btc": hold_btc,
+                                                   "hold_usdt": hold_usdt}}
 
 
 def rates_view(shared: Journal | None, max_calls: int = 6) -> dict:
@@ -117,6 +134,7 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
         "macro": macro_view(j),
         "universe": j.get("universe"),
         "rates": rates_view(shared, max_calls),
+        "context": shared.get("context_feeds") if shared else None,
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),
         "equity": [[r["ts"], r["equity"]] for r in eq],

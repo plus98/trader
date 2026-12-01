@@ -166,3 +166,65 @@ def shared_store(data_dir: str | Path) -> Journal:
 def usd_rate_series(store: Journal) -> list[tuple[int, float]]:
     return [(r["ts"], r["price"]) for r in
             store.rows("SELECT ts, price FROM fx_rates WHERE source='nerkh' AND symbol='USD' ORDER BY ts")]
+
+
+class ContextFeeds:
+    """Free market context, refreshed hourly, cached in the shared store, never blocking trading
+    (any feed that fails is simply missing). All sources are public; no account or key needed.
+
+    * fear_greed            - alternative.me Crypto Fear & Greed index (0 = extreme fear)
+    * btc_funding_pct_8h    - Binance BTCUSDT perpetual funding rate (crowded longs when high)
+    * wallex_vs_binance_pct - Wallex BTCUSDT mid vs Binance (local premium / stale quotes)
+    * wallex_vs_nobitex_pct - Wallex BTCUSDT mid vs Nobitex, the largest Iranian exchange
+    """
+    KEY = "context_feeds"
+
+    def __init__(self, store: Journal, exchange=None, transport: httpx.BaseTransport | None = None):
+        self.store = store
+        self.ex = exchange
+        self.http = httpx.Client(timeout=12, transport=transport, headers={"User-Agent": "tradebot/0.1"})
+
+    def _get(self, url, **params):
+        r = self.http.get(url, params=params)
+        r.raise_for_status()
+        return r.json()
+
+    def refresh(self) -> dict:
+        items: dict = {}
+        try:
+            d = self._get("https://api.alternative.me/fng/", limit=1)["data"][0]
+            items["fear_greed"] = {"value": int(d["value"]), "label": d["value_classification"]}
+        except Exception as e:
+            log.info("fear&greed unavailable: %s", e)
+        try:
+            d = self._get("https://fapi.binance.com/fapi/v1/premiumIndex", symbol="BTCUSDT")
+            items["btc_funding_pct_8h"] = round(float(d["lastFundingRate"]) * 100, 4)
+        except Exception as e:
+            log.info("funding unavailable: %s", e)
+        local = None
+        try:
+            st = (self.ex.market_stats() or {}).get("BTCUSDT") if self.ex else None
+            if st and st.bid and st.ask:
+                local = (st.bid + st.ask) / 2
+        except Exception as e:
+            log.info("wallex stats unavailable: %s", e)
+        if local:
+            try:
+                d = self._get("https://api.binance.com/api/v3/ticker/bookTicker", symbol="BTCUSDT")
+                ref = (float(d["bidPrice"]) + float(d["askPrice"])) / 2
+                items["wallex_vs_binance_pct"] = round((local / ref - 1) * 100, 3)
+            except Exception as e:
+                log.info("binance ticker unavailable: %s", e)
+            try:
+                d = self._get("https://apiv2.nobitex.ir/v3/orderbook/BTCUSDT")
+                b, a = float(d["bids"][0][0]), float(d["asks"][0][0])
+                ref = (min(a, b) + max(a, b)) / 2
+                items["wallex_vs_nobitex_pct"] = round((local / ref - 1) * 100, 3)
+            except Exception as e:
+                log.info("nobitex orderbook unavailable: %s", e)
+        self.store.set(self.KEY, {"ts": int(time.time()), "items": items})
+        return items
+
+    def latest(self, max_age_s: float = 3 * 3600) -> dict:
+        d = self.store.get(self.KEY) or {}
+        return d.get("items", {}) if time.time() - d.get("ts", 0) <= max_age_s else {}

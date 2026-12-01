@@ -85,3 +85,30 @@ def test_dashboard_json_never_contains_infinity_or_nan():
     body = to_json({"pf": float("inf"), "x": [float("nan"), 1.5], "n": {"y": float("-inf")}})
     assert json.loads(body) == {"pf": None, "x": [None, 1.5], "n": {"y": None}}
     assert b"Infinity" not in body and b"NaN" not in body
+
+
+def test_account_view_continuous_across_currency_switch_with_benchmarks(tmp_path):
+    j = Journal(tmp_path / "j.db")
+    # before the switch: Toman rows (unit NULL); after: USDT rows
+    j.x("INSERT INTO equity(ts, equity, quote, account, usdt_tmn) VALUES(100, 0, 0, 3000000, 300000)")
+    j.x("INSERT INTO equity(ts, equity, quote, account, usdt_tmn, unit, btc_usdt) VALUES(200, 0, 0, 10, 300000, 'USDT', 60000)")
+    j.x("INSERT INTO equity(ts, equity, quote, account, usdt_tmn, unit, btc_usdt) VALUES(300, 0, 0, 11, 300000, 'USDT', 66000)")
+    j.set("bench_start", {"ts": 200, "equity_usdt": 10, "btc_usdt": 60000})
+    v = account_view(j, None)
+    assert [p[1] for p in v["points"]] == [3_000_000, 3_000_000, 3_300_000]    # Toman, continuous
+    assert [round(p[2], 6) for p in v["points"]] == [10, 10, 11]              # dollars
+    assert v["benchmarks"]["hold_usdt"] == [[200, 10], [300, 10]]
+    assert [round(x[1], 6) for x in v["benchmarks"]["hold_btc"]] == [10, 11]  # BTC +10%
+
+
+def test_context_feeds_fail_open(tmp_path):
+    from tradebot.marketdata import ContextFeeds
+
+    def h(req):
+        if "alternative.me" in str(req.url):
+            return httpx.Response(200, json={"data": [{"value": "12", "value_classification": "Extreme Fear"}]})
+        return httpx.Response(503, json={})
+    store = Journal(tmp_path / "s.db")
+    items = ContextFeeds(store, None, transport=httpx.MockTransport(h)).refresh()
+    assert items == {"fear_greed": {"value": 12, "label": "Extreme Fear"}}
+    assert ContextFeeds(store).latest() == items

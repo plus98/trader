@@ -31,7 +31,8 @@ _SOURCE = {
     "1h": ("60", 3600), "4h": ("60", 3600), "12h": ("60", 3600),
     "1d": ("D", 86400),
 }
-_PAGE_BARS = 500
+# Max bars Wallex returns per call, by resolution (verified: "D" stops at 399).
+_PAGE_BARS = {"1": 500, "60": 500, "D": 390}
 
 
 def fmt_decimal(value: float, places: int, rounding=ROUND_DOWN) -> str:
@@ -127,7 +128,7 @@ class WallexExchange(Exchange):
         res, base_sec = _SOURCE[timeframe]
         tf_sec = TIMEFRAMES[timeframe]
         start -= start % tf_sec  # align so the first aggregated bucket is complete
-        page = _PAGE_BARS * base_sec
+        page = _PAGE_BARS.get(res, 390) * base_sec
         bars: dict[int, Candle] = {}
         cur = start
         while cur <= end:

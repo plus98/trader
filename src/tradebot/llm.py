@@ -229,7 +229,12 @@ Judge whether the setup is worth taking *now*. Weigh:
 - the macro view distilled from Iranian news channels (Toman/Tether direction, domestic gold, war
   risk). A rising USDT_TMN tilt lifts every TMN price without real crypto strength; weigh each
   asset's tilt by its weight and the channels' measured reliability;
+- external context when present: Crypto Fear & Greed (extreme readings are crowded sentiment),
+  BTC funding rate (high positive = crowded leverage longs), Wallex vs Binance/Nobitex price gaps
+  (a rich local price means a worse entry);
 - the bot's own lessons from past trades and how your past vetoes performed (calibration).
+Trend-following profits come from a few large winners: do not veto merely because a breakout looks
+extended; veto when the evidence is clearly against it.
 
 Be decisive and calibrated: confidence is your probability that taking this trade is better than
 skipping it. Reject when evidence is weak or conflicting; approval should be earned.

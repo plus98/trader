@@ -30,8 +30,9 @@ from .config import Config
 from .exchange import Exchange, ExchangeError, PaperExchange, create_exchange
 from .exchange.base import TIMEFRAMES, closed_only
 from .journal import Journal
-from .marketdata import NerkhClient, shared_store
+from .marketdata import ContextFeeds, NerkhClient, shared_store
 from .llm import LLMError, make_llm, review_trade
+from .allocator import rebalance_orders, replay_state, sma, target_weights, trend_state
 from .models import Action, OrderBook, Position, Side
 from .portfolio import estimate_fill, plan_funding, trend_score
 from .risk import RiskManager, round_down
@@ -63,6 +64,17 @@ class Engine:
         if len(quotes) != 1:
             raise ValueError(f"all symbols must share one quote currency, got {quotes}")
         self.quote = quotes.pop()
+        self._stats: dict = {}
+        self._check_units()
+        recorded = self.journal.get("quote") or (self.journal.get("status") or {}).get("quote")
+        if recorded and recorded != self.quote:
+            raise ValueError(f"this journal holds {recorded} amounts but the config trades in {self.quote}. "
+                             f"Stop the agent, back up {cfg.data_path}, then run `tradebot migrate-quote`.")
+        self.journal.set("quote", self.quote)
+        self.core_syms: list[str] = list(cfg.core.assets) if cfg.core.enabled else []
+        for cs in self.core_syms:
+            if cs not in markets or markets[cs].quote != self.quote:
+                raise ValueError(f"core asset {cs} must be a {self.quote} market on {cfg.exchange.name}")
         if live:
             self.ex = self.data_ex
         else:
@@ -97,13 +109,13 @@ class Engine:
         self.shared = shared_store(cfg.data_dir)
         self.nerkh = (NerkhClient(self.shared, max_calls_per_day=cfg.rates.nerkh_max_calls_per_day)
                       if cfg.rates.nerkh_enabled else None)
+        self.context = ContextFeeds(self.shared, self.data_ex)
         self.kill_file = cfg.data_path / "KILL"
         self._timers: dict[str, float] = {}
         self._opt_thread: threading.Thread | None = None
         self._snaps: dict[str, dict] = {}        # latest indicator snapshot per symbol
         self._funding_books: dict[str, OrderBook] = {}
         self._candle_cache: dict[str, tuple[float, list]] = {}  # symbol -> (fetched_at, closed bars)
-        self._stats: dict = {}
         self._universe: list[str] = list(self.journal.get("universe_prev", []) or [])
         self.stop_event = threading.Event()
 
@@ -149,7 +161,8 @@ class Engine:
         if stats and self.cfg.universe.enabled and self._due("universe", self.cfg.universe.rescan_minutes * 60):
             self._rescan_universe(stats, markets)
         positions = self.journal.positions()
-        active = [s for s in dict.fromkeys([*positions, *self.cfg.symbols, *self._universe]) if s in markets]
+        active = [s for s in dict.fromkeys([*self.core_syms, *positions, *self.cfg.symbols, *self._universe])
+                  if s in markets]
         books: dict[str, OrderBook] = {}
         for s in active:
             if s in positions or s not in self._stats:
@@ -165,7 +178,9 @@ class Engine:
         quote_total = bal[self.quote].total if self.quote in bal else 0.0
         account, holdings, usdt_tmn = self._account_value(bal, books, markets)
         equity = account
-        self.journal.equity_point(equity, quote_total, account, usdt_tmn)
+        btc = self._stats.get("BTCUSDT")
+        self.journal.equity_point(equity, quote_total, account, usdt_tmn, self.quote,
+                                  btc.last if btc and btc.last else None)
         if self._due("holdings", 900):
             self.journal.holdings_snapshot(holdings)
         peak = max(self.journal.get("equity_peak", equity), equity)
@@ -177,6 +192,8 @@ class Engine:
             self.journal.set("sod", sod)
         drawdown = (peak - equity) / peak * 100 if peak > 0 else 0.0
         self._reconcile(bal)
+        if self.quote == "USDT" and not self.journal.get("bench_start") and btc and btc.last and equity > 0:
+            self.journal.set("bench_start", {"ts": int(now), "equity_usdt": equity, "btc_usdt": btc.last})
 
         ctx = {"now": now, "equity": equity, "free_quote": bal[self.quote].free if self.quote in bal else 0.0,
                "drawdown": drawdown, "sod_equity": sod["equity"], "killed": killed, "balances": bal,
@@ -184,10 +201,20 @@ class Engine:
         status_syms = {}
         for s in active:
             try:
-                status_syms[s] = self._process_symbol(s, books[s], ctx)
+                if s in self.core_syms:
+                    status_syms[s] = self._process_core(s, books[s], ctx)
+                else:
+                    status_syms[s] = self._process_symbol(s, books[s], ctx)
             except ExchangeError as e:
                 self.journal.event("exchange", f"{s}: {e}", "error")
                 status_syms[s] = {"error": str(e)}
+        if self.core_syms:
+            try:
+                self._core_step(ctx)
+            except ExchangeError as e:
+                self.journal.event("core", f"rebalance failed: {e}", "error")
+                self.journal.set("core_pending", True)
+        ctx.setdefault("core_reserve", float(self.journal.get("core_reserve", 0.0) or 0.0))
         if ctx["candidates"]:
             self._select_and_enter(ctx)
         self.journal.set("status", {
@@ -198,6 +225,7 @@ class Engine:
             "review": {"enabled": self.cfg.review.enabled, "model": self.cfg.review.model,
                        "backend": self.llm.name if self.llm else None},
             "symbols": status_syms, "regime": self.journal.get("regime"),
+            "core": self.journal.get("core_status") if self.core_syms else None,
             "universe": {"tracked": len([k for k in self._stats if k.endswith(self.quote)]),
                          "eligible": len(self._universe), "core": list(self.cfg.symbols)},
         })
@@ -208,7 +236,7 @@ class Engine:
         rows = []
         for sym, st in stats.items():
             m = markets.get(sym)
-            if not m or m.quote != self.quote or m.base in U.exclude:
+            if not m or m.quote != self.quote or m.base in U.exclude or sym in self.core_syms:
                 continue
             ok = st.quote_volume_24h >= U.min_volume_24h_quote and (st.spread_pct or 99) <= U.max_spread_pct
             rows.append({"symbol": sym, "volume_24h": st.quote_volume_24h, "spread_pct": st.spread_pct,
@@ -227,30 +255,68 @@ class Engine:
                                            + (f"; dropped {sorted(removed)}" if removed else ""))
         self.journal.set("universe_prev", self._universe)
 
+    def _price_in_quote(self, asset, books, markets, usdt_tmn) -> float:
+        """Best available bid for ``asset`` in the quote currency, bridging through USDT/TMN for
+        coins that only trade against the other one (dust, Toman itself)."""
+        if asset == self.quote:
+            return 1.0
+        sym = f"{asset}{self.quote}"
+        book = books.get(sym) or self._funding_books.get(sym)
+        if book and book.best_bid:
+            return book.best_bid
+        st = self._stats.get(sym)
+        if st and st.bid > 0:
+            return st.bid
+        if sym in markets and markets[sym].last_price:
+            return markets[sym].last_price
+        if usdt_tmn:
+            if self.quote == "TMN" and f"{asset}USDT" in markets:
+                return markets[f"{asset}USDT"].last_price * usdt_tmn
+            if self.quote == "USDT":
+                if asset == "TMN":
+                    return 1 / usdt_tmn
+                if f"{asset}TMN" in markets:
+                    return markets[f"{asset}TMN"].last_price / usdt_tmn
+        return 0.0
+
     def _account_value(self, bal, books, markets):
-        """Value of EVERYTHING in the account (dust included) in the quote currency."""
-        usdt = markets.get(f"USDT{self.quote}")
-        usdt_px = usdt.last_price if usdt else None
+        """Value of EVERYTHING in the account (dust included) in the quote currency.
+        Also returns the USDT/TMN rate so history can be shown in both currencies."""
+        u = markets.get("USDTTMN")
+        usdt_tmn = (self._stats["USDTTMN"].last if "USDTTMN" in self._stats and self._stats["USDTTMN"].last
+                    else (u.last_price if u else None))
         total, rows = 0.0, []
         for asset, b in bal.items():
             if b.total <= 0:
                 continue
-            if asset == self.quote:
-                px = 1.0
-            else:
-                sym = f"{asset}{self.quote}"
-                book = books.get(sym) or self._funding_books.get(sym)
-                if book and book.best_bid:
-                    px = book.best_bid
-                elif sym in markets:
-                    px = markets[sym].last_price
-                elif f"{asset}USDT" in markets and usdt_px:
-                    px = markets[f"{asset}USDT"].last_price * usdt_px
-                else:
-                    px = 0.0
+            px = self._price_in_quote(asset, books, markets, usdt_tmn)
             total += b.total * px
             rows.append((asset, b.total, px, b.total * px))
-        return total, rows, usdt_px
+        return total, rows, usdt_tmn
+
+    def _min_order(self, symbol: str) -> float:
+        """Smallest order we place on ``symbol``, in that market's quote currency: the exchange's
+        own minimum and, for markets in our quote currency, the configured floor."""
+        m = self.data_ex.market(symbol)
+        st = self._stats.get(symbol)
+        venue = max(m.min_notional or 0.0, st.min_notional if st else 0.0)
+        return max(self.cfg.risk.min_order_quote, venue) if m.quote == self.quote else venue
+
+    def _check_units(self) -> None:
+        """Refuse to run a USDT account with Toman-sized settings (a 1000x mistake)."""
+        if self.quote != "USDT":
+            return
+        bad = []
+        if self.cfg.risk.min_order_quote > 100:
+            bad.append(f"risk.min_order_quote={self.cfg.risk.min_order_quote}")
+        if self.cfg.risk.max_order_quote > 1e6:
+            bad.append(f"risk.max_order_quote={self.cfg.risk.max_order_quote}")
+        if self.cfg.universe.min_volume_24h_quote > 1e8:
+            bad.append(f"universe.min_volume_24h_quote={self.cfg.universe.min_volume_24h_quote}")
+        if self.cfg.portfolio.min_volume_24h_quote > 1e8:
+            bad.append(f"portfolio.min_volume_24h_quote={self.cfg.portfolio.min_volume_24h_quote}")
+        if bad:
+            raise ValueError("quote currency is USDT but these look like Toman amounts: " + ", ".join(bad))
 
     def _reconcile(self, bal) -> None:
         """If a position disappeared on the exchange (closed by hand), stop tracking it."""
@@ -265,11 +331,15 @@ class Engine:
                 self.journal.drop_position(s)
 
     # ============================================================== symbol
-    def _closed_candles(self, symbol: str, now: float) -> list:
+    def _closed_candles(self, symbol: str, now: float, timeframe: str | None = None,
+                        lookback: int | None = None) -> list:
         """Closed candles for the lookback window, re-downloaded only when a new bar should have
         closed (plus a safety refresh every 15 min). Keeps API load flat as symbols are added."""
-        tf_sec = TIMEFRAMES[self.cfg.timeframe]
-        cached = self._candle_cache.get(symbol)
+        tf = timeframe or self.cfg.timeframe
+        tf_sec = TIMEFRAMES[tf]
+        lb = lookback or self.cfg.lookback_bars
+        key = symbol if tf == self.cfg.timeframe else f"{symbol}|{tf}"
+        cached = self._candle_cache.get(key)
         if cached:
             fetched_at, bars = cached
             next_close = (bars[-1].ts + 2 * tf_sec) if bars else 0
@@ -278,15 +348,14 @@ class Engine:
         if cached and cached[1]:
             # incremental: only the bars since the last one we have (re-fetch that one too)
             old_bars = cached[1]
-            fresh = self.ex.candles(symbol, self.cfg.timeframe, old_bars[-1].ts, int(now))
+            fresh = self.ex.candles(symbol, tf, old_bars[-1].ts, int(now))
             merged = {b.ts: b for b in old_bars}
             merged.update({b.ts: b for b in fresh})
-            bars = [merged[k] for k in sorted(merged)][-self.cfg.lookback_bars:]
+            bars = [merged[k] for k in sorted(merged)][-lb:]
         else:
-            bars = self.ex.candles(symbol, self.cfg.timeframe,
-                                   int(now - self.cfg.lookback_bars * tf_sec), int(now))
-        bars = closed_only(bars, self.cfg.timeframe, now)
-        self._candle_cache[symbol] = (now, bars)
+            bars = self.ex.candles(symbol, tf, int(now - lb * tf_sec), int(now))
+        bars = closed_only(bars, tf, now)
+        self._candle_cache[key] = (now, bars)
         return bars
 
     def _active_strategy(self, symbol: str):
@@ -319,6 +388,13 @@ class Engine:
                                        f"- market data looks stale, entries paused", "warning")
 
         pos = self.journal.positions().get(symbol)
+        if (pos is None and new_bar and self.journal.get(f"last_bar:{symbol}") is None
+                and now - (last.ts + tf_sec) > 7200):
+            # first sight of this market (new symbol or after a cut-over): don't act on a bar
+            # that closed hours ago, wait for the next one
+            self.journal.set(f"last_bar:{symbol}", last.ts)
+            st["note"] = "waiting for the next candle"
+            return st
         adopted_now = False
         if pos is None and self.cfg.portfolio.adopt_holdings:
             pos = self._maybe_adopt(symbol, m, book, ctx["balances"], atr_now)
@@ -370,7 +446,8 @@ class Engine:
     def _rank(self, symbol, sig, snap) -> float:
         """Higher = better entry candidate: trend strength, then signal strength, then liquidity."""
         vol = self._stats[symbol].quote_volume_24h if symbol in self._stats else 0.0
-        return round(trend_score(snap) + 0.05 * sig.strength + 0.01 * math.log10(1 + vol / 1e9), 5)
+        floor = max(self.cfg.universe.min_volume_24h_quote, 1.0)
+        return round(trend_score(snap) + 0.05 * sig.strength + 0.01 * math.log10(1 + vol / floor), 5)
 
     def _select_and_enter(self, ctx) -> None:
         """Only the best-ranked signals of this candle go through review and execution; the rest
@@ -410,7 +487,7 @@ class Engine:
             block = f"spread {book.spread_pct:.2f}% > {self.cfg.risk.max_spread_pct}%"
         elif 0 < m.quote_volume_24h < self.cfg.portfolio.min_volume_24h_quote:
             block = f"24h volume {m.quote_volume_24h:,.0f} below liquidity floor"
-        elif (len(self.journal.positions()) >= self.cfg.risk.max_open_positions
+        elif (self._satellite_count() >= self.cfg.risk.max_open_positions
               and not self.cfg.portfolio.rotation):
             block = f"{self.cfg.risk.max_open_positions} positions already open"
         else:
@@ -437,18 +514,18 @@ class Engine:
         plan = self._funding_plan(symbol, snap, ctx, fee_rate)
         size = self.risk.size_entry(equity=ctx["equity"], free_quote=plan.available, price=entry_px,
                                     atr=atr_now, amount_precision=m.amount_precision,
-                                    fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
+                                    fee_rate=fee_rate, min_notional=self._min_order(symbol), risk_mult=mult)
         if size.ok:  # now plan only what this size needs
             need = size.notional * (1 + fee_rate + self.cfg.risk.max_slippage_pct / 100)
             plan = self._funding_plan(symbol, snap, ctx, fee_rate, needed=need)
             if plan.available < need * 0.98:
                 size = self.risk.size_entry(equity=ctx["equity"], free_quote=plan.available, price=entry_px,
                                             atr=atr_now, amount_precision=m.amount_precision,
-                                            fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
+                                            fee_rate=fee_rate, min_notional=self._min_order(symbol), risk_mult=mult)
         if not size.ok:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked", size.reason)
             return
-        if len(self.journal.positions()) >= self.cfg.risk.max_open_positions and not any(
+        if self._satellite_count() >= self.cfg.risk.max_open_positions and not any(
                 l.kind == "rotation" for l in plan.legs):
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "blocked",
                                   f"{self.cfg.risk.max_open_positions} positions already open")
@@ -495,7 +572,7 @@ class Engine:
         if not b or not bid or not atr_now:
             return None
         qty = round_down(b.free, m.amount_precision)
-        if qty * bid < max(self.cfg.risk.min_order_quote, m.min_notional):
+        if qty * bid < self._min_order(symbol):
             return None
         stop = bid - self.cfg.portfolio.adopted_stop_atr_mult * atr_now
         pos = Position(symbol=symbol, qty=qty, entry_price=bid, stop=stop, take_profit=None,
@@ -519,7 +596,7 @@ class Engine:
         rotation = []
         if P.rotation:
             for s, p in self.journal.positions().items():
-                if s == symbol or s not in self._snaps:
+                if s == symbol or s not in self._snaps or p.strategy == "core_trend":
                     continue
                 m = self.data_ex.market(s)
                 b = bal.get(m.base)
@@ -529,12 +606,16 @@ class Engine:
                                      "amount_precision": m.amount_precision,
                                      "score": trend_score(self._snaps[s])})
         # exposure cap: how much more may be invested in total
-        invested = sum(p.qty * (self._snaps.get(s, {}).get("close") or p.entry_price)
-                       for s, p in self.journal.positions().items())
-        room = ctx["equity"] * P.max_capital_pct / 100 - invested
+        sat = {s: p for s, p in self.journal.positions().items() if p.strategy != "core_trend"}
+        invested = sum(p.qty * (self._snaps.get(s, {}).get("close") or p.entry_price) for s, p in sat.items())
+        if self.core_syms:
+            room = ctx["equity"] * self.cfg.core.satellite_max_pct / 100 - invested
+        else:
+            room = ctx["equity"] * P.max_capital_pct / 100 - invested
+        free = max(0.0, ctx["free_quote"] - ctx.get("core_reserve", 0.0))
         if needed is None:
             needed = float("inf")
-        plan = plan_funding(needed_quote=needed, free_quote=ctx["free_quote"], funding=funding,
+        plan = plan_funding(needed_quote=needed, free_quote=free, funding=funding,
                             rotation=rotation, fee_rate=fee_rate,
                             min_order_quote=self.cfg.risk.min_order_quote, buy_score=trend_score(snap),
                             rotation_margin=P.rotation_margin)
@@ -594,6 +675,10 @@ class Engine:
                        "regime": self.journal.get("regime")},
             "expert_opinions": self.signals.opinions_for(m.base, self.cfg.signals.max_age_hours) if self.signals else [],
             "macro_view_from_news_channels": self.journal.get("macro_view") if self.macro else None,
+            "external_context": self.context.latest(),
+            "portfolio_role": ("satellite: a daily breakout sleeve capped at "
+                               f"{self.cfg.core.satellite_max_pct:.0f}% of equity; a separate rule-based core "
+                               "holds BTC/gold while their daily trend is up") if self.core_syms else "single strategy",
             "lessons": [l["text"] for l in self.journal.active_lessons(self.cfg.learning.max_lessons)],
             "your_veto_calibration": learning.calibration(self.journal),
             "strategy_out_of_sample_test": oos,
@@ -628,7 +713,7 @@ class Engine:
         afford = round_down(free / (ask * (1 + fee_rate + self.cfg.risk.max_slippage_pct / 100)),
                             m.amount_precision)
         qty = min(size.qty, afford)
-        if qty * ask < max(self.cfg.risk.min_order_quote, m.min_notional):
+        if qty * ask < self._min_order(symbol):
             self.journal.event("execution", f"{symbol}: only {free:,.0f} {self.quote} free after funding; "
                                             f"entry skipped", "warning")
             self.journal.x("UPDATE decisions SET outcome='not_filled' WHERE id=?", (decision_id,))
@@ -658,7 +743,8 @@ class Engine:
         self.journal.event("trade", f"BUY {qty} {symbol} @ {px:,.2f} stop {size.stop:,.2f}"
                                     + (f" tp {tp:,.2f}" if tp else ""))
 
-    def _exit(self, symbol: str, pos: Position, reason: str, book: OrderBook, qty: float | None = None):
+    def _exit(self, symbol: str, pos: Position, reason: str, book: OrderBook, qty: float | None = None,
+              kind: str = "exit"):
         m = self.data_ex.market(symbol)
         b = self.ex.balances().get(m.base)
         qty = round_down(min(pos.qty if qty is None else qty, pos.qty, b.free if b else 0.0),
@@ -674,15 +760,237 @@ class Engine:
         px = order.avg_price
         fee_quote = order.executed_quote * (self.ex.taker_fee_rate(symbol) or self.cfg.risk.fee_rate)
         tid = self.journal.close_trade(pos, px, fee_quote, order.executed_qty, reason)
-        self.journal.fill(symbol, "SELL", order.executed_qty, px, fee_quote, order.client_id, "exit", reason)
+        if pos.strategy == "core_trend":   # rule-based: no Claude post-mortem, no streak counting
+            self.journal.x("UPDATE closed_trades SET lesson_done=1 WHERE id=?", (tid,))
+        self.journal.fill(symbol, "SELL", order.executed_qty, px, fee_quote, order.client_id, kind, reason)
         left = round_down(pos.qty - order.executed_qty, m.amount_precision)
-        if left <= 0 or left * px < max(self.cfg.risk.min_order_quote, m.min_notional):
+        if left <= 0 or left * px < self._min_order(symbol):
             self.journal.drop_position(symbol)
         else:
             pos.entry_fee *= left / pos.qty
             pos.qty = left
             self.journal.save_position(pos)
         self.journal.event("trade", f"SELL {order.executed_qty} {symbol} @ {px:,.2f} ({reason}) trade #{tid}")
+
+    def _satellite_count(self) -> int:
+        return sum(1 for p in self.journal.positions().values() if p.strategy != "core_trend")
+
+    # ================================================================= core
+    def _process_core(self, symbol: str, book: OrderBook, ctx: dict) -> dict:
+        """Every tick: backstop stop. On each new daily close: update the trend state."""
+        C = self.cfg.core
+        now = ctx["now"]
+        bars = self._closed_candles(symbol, now, timeframe="1d", lookback=C.sma + 60)
+        st = {"price": book.mid, "bid": book.best_bid, "ask": book.best_ask,
+              "spread_pct": round(book.spread_pct or 0, 3), "strategy": "core_trend", "bars": len(bars)}
+        if len(bars) < C.sma:
+            st["note"] = f"core: needs {C.sma} daily candles, has {len(bars)}"
+            ctx.setdefault("core_info", {})[symbol] = {"state": None, "stale": True, "book": book}
+            return st
+        closes = [b.close for b in bars]
+        last = bars[-1]
+        stale = now - (last.ts + 86400) > 1.5 * 86400
+        band = C.band_pct / 100
+        prev = self.journal.get(f"core_state:{symbol}")
+        if self.journal.get(f"core_bar:{symbol}") != last.ts:
+            state = replay_state(closes, C.sma, band) if prev is None else trend_state(closes, C.sma, band, prev)
+            if self.journal.get(f"core_lockout:{symbol}") and state is False:
+                self.journal.x("DELETE FROM kv WHERE key=?", (f"core_lockout:{symbol}",))
+                self.journal.event("core", f"{symbol}: trend turned off after the backstop stop; re-entry allowed again")
+            if state != prev:
+                self.journal.event("core", f"{symbol}: trend {'ON' if state else 'OFF'} (close {closes[-1]:,.2f} vs "
+                                           f"{C.sma}-day average {sma(closes, C.sma):,.2f})")
+            self.journal.set(f"core_state:{symbol}", state)
+            self.journal.set(f"core_bar:{symbol}", last.ts)
+            ctx["core_due"] = True
+        else:
+            state = prev
+        pos = self.journal.positions().get(symbol)
+        if pos and pos.strategy == "core_trend" and book.best_bid and book.best_bid <= pos.stop:
+            self._exit(symbol, pos, "core backstop stop", self.ex.orderbook(symbol), kind="core")
+            self.journal.set(f"core_lockout:{symbol}", True)
+            self.journal.event("core", f"{symbol}: backstop stop hit; no re-entry until the trend resets", "warning")
+            pos = self.journal.positions().get(symbol)
+        avg = sma(closes, C.sma)
+        ctx.setdefault("core_info", {})[symbol] = {"state": state, "stale": stale, "book": book}
+        st.update({"last_bar": last.ts, "stale": stale, "position": pos.__dict__ if pos else None,
+                   "trend_score": round(closes[-1] / avg - 1, 5),
+                   "core": {"state": state, "sma": avg, "close": closes[-1], "target_weight": C.assets[symbol],
+                            "distance_pct": round((closes[-1] / avg - 1) * 100, 2),
+                            "on_above": avg * (1 + band), "off_below": avg * (1 - band),
+                            "locked": bool(self.journal.get(f"core_lockout:{symbol}"))}})
+        return st
+
+    def _core_values(self, info: dict) -> dict[str, float]:
+        out = {}
+        for sym, p in self.journal.positions().items():
+            if sym in info and p.strategy == "core_trend" and info[sym]["book"].best_bid:
+                out[sym] = p.qty * info[sym]["book"].best_bid
+        return out
+
+    def _core_step(self, ctx: dict) -> None:
+        """Rebalance the core after a new daily close (or retry an unfinished rebalance)."""
+        C = self.cfg.core
+        info = ctx.get("core_info", {})
+        now = ctx["now"]
+        pending = bool(self.journal.get("core_pending", False))
+        if not (ctx.get("core_due") or (pending and self._due("core_retry", 300))):
+            return
+        if ctx["killed"]:
+            self.journal.event("core", "kill switch is on: core rebalance postponed", "warning")
+            self.journal.set("core_pending", True)
+            return
+        if set(info) != set(self.core_syms) or any(i["stale"] or i["state"] is None for i in info.values()):
+            self.journal.event("core", "daily data missing or stale: core rebalance postponed", "warning")
+            self.journal.set("core_pending", True)
+            return
+        equity = ctx["equity"]
+        bal = ctx["balances"]
+        positions = self.journal.positions()
+        for sym in self.core_syms:    # coins already held (e.g. bought before the core existed)
+            m = self.data_ex.market(sym)
+            b, bid = bal.get(m.base), info[sym]["book"].best_bid
+            if sym not in positions and b and bid and b.free * bid >= self._min_order(sym):
+                qty = round_down(b.free, m.amount_precision)
+                self.journal.save_position(Position(
+                    symbol=sym, qty=qty, entry_price=bid, stop=bid * (1 - C.catastrophic_stop_pct / 100),
+                    take_profit=None, highest=bid, opened_at=int(now), strategy="core_trend",
+                    risk_per_unit=bid * C.catastrophic_stop_pct / 100))
+                self.journal.event("core", f"{sym}: existing {qty} {m.base} now managed by the core")
+        current = self._core_values(info)
+        states = {s: bool(info[s]["state"]) and not self.journal.get(f"core_lockout:{s}") for s in self.core_syms}
+        targets = target_weights(states, C.assets)
+        orders = rebalance_orders(current, targets, equity, C.drift_pct / 100,
+                                  {s: self._min_order(s) for s in self.core_syms}, universe=self.core_syms)
+        status = {"ts": int(now), "states": states, "targets": targets, "equity": equity,
+                  "current_values": current, "orders": [o.__dict__ for o in orders], "dry_run": C.dry_run}
+        if orders and C.dry_run:
+            self.journal.event("core", "DRY RUN - would " + "; ".join(
+                f"{o.side} {o.value:,.2f} {self.quote} of {o.symbol} ({o.reason})" for o in orders))
+            orders = []
+        ok = True
+        for o in orders:
+            try:
+                ok = self._core_order(o, ctx) and ok
+            except ExchangeError as e:
+                self.journal.event("core", f"{o.side} {o.symbol} failed: {e}", "error")
+                ok = False
+        self.journal.set("core_pending", not ok)
+        after = self._core_values(info)
+        reserve = sum(max(0.0, w * equity - after.get(s, 0.0)) for s, w in targets.items())
+        ctx["core_reserve"] = reserve
+        self.journal.set("core_reserve", reserve)
+        status.update({"values_after": after, "reserve": reserve, "pending": not ok})
+        self.journal.set("core_status", status)
+
+    def _core_order(self, o, ctx) -> bool:
+        C = self.cfg.core
+        sym = o.symbol
+        m = self.data_ex.market(sym)
+        book = self.ex.orderbook(sym)
+        if (book.spread_pct or 99) > C.max_spread_pct:
+            self.journal.event("core", f"{sym}: spread {book.spread_pct or 0:.2f}% too wide, {o.side} postponed", "warning")
+            return False
+        if o.side == "SELL":
+            pos = self.journal.positions().get(sym)
+            if not pos:
+                return True
+            full = o.reason == "trend off"
+            qty = pos.qty if full else min(pos.qty, o.value / book.best_bid)
+            self._exit(sym, pos, f"core: {o.reason}", book, qty=qty, kind="core")
+            return (sym not in self.journal.positions()) if full else True
+        fee = self.ex.taker_fee_rate(sym) or self.cfg.risk.fee_rate
+        slip = self.cfg.risk.max_slippage_pct / 100
+        b = self.ex.balances().get(self.quote)
+        free = b.free if b else 0.0
+        ask = book.best_ask
+        value = min(o.value, free / (1 + fee + slip))
+        qty = round_down(value / ask, m.amount_precision)
+        if qty * ask < self._min_order(sym):
+            self.journal.event("core", f"{sym}: only {free:,.2f} {self.quote} free, buy postponed", "warning")
+            return False
+        _, est_slip, filled = estimate_fill(book, Side.BUY, qty)
+        if filled < 0.999 or est_slip > self.cfg.risk.max_slippage_pct:
+            self.journal.event("core", f"{sym}: book too thin (slippage {est_slip:.2f}%), buy postponed", "warning")
+            return False
+        old = self.journal.positions().get(sym)
+        order = self._execute(sym, Side.BUY, qty, book)
+        if order.executed_qty <= 0:
+            self.journal.event("core", f"{sym}: buy not filled ({order.status})", "warning")
+            return False
+        got = order.executed_qty
+        if self.live:   # the fee may be taken in the coin: trust the wallet
+            wb = self.ex.balances().get(m.base)
+            if wb:
+                got = min(got, max(0.0, wb.free - (old.qty if old else 0.0)))
+        got = round_down(got, m.amount_precision)
+        px = order.avg_price
+        fee_q = order.executed_quote * fee
+        if old:
+            qty_n = old.qty + got
+            entry = (old.qty * old.entry_price + got * px) / qty_n
+            old.qty, old.entry_price, old.entry_fee = qty_n, entry, old.entry_fee + fee_q
+            old.stop = entry * (1 - C.catastrophic_stop_pct / 100)
+            old.risk_per_unit = entry - old.stop
+            old.highest = max(old.highest, px)
+            self.journal.save_position(old)
+        else:
+            stop = px * (1 - C.catastrophic_stop_pct / 100)
+            self.journal.save_position(Position(
+                symbol=sym, qty=got, entry_price=px, stop=stop, take_profit=None, highest=px,
+                opened_at=int(time.time()), strategy="core_trend", entry_fee=fee_q, risk_per_unit=px - stop))
+        self.journal.fill(sym, "BUY", got, px, fee_q, order.client_id, "core", o.reason)
+        self.journal.event("trade", f"core BUY {got} {sym} @ {px:,.2f} ({o.reason})")
+        return got >= qty * 0.98
+
+    # ================================================================ sweep
+    def _sweep_toman(self) -> None:
+        """Convert idle Toman to USDT. Central-bank halts, caps and price bands are normal here:
+        any failure backs off (1 h doubling to 12 h) and is retried later."""
+        S = self.cfg.sweep
+        now = time.time()
+        if now < float(self.journal.get("sweep_backoff_until", 0) or 0):
+            return
+        bal = self.ex.balances().get("TMN")
+        free = bal.free if bal else 0.0
+        if free < S.min_order_tmn:
+            return
+        day = utc_day_start(now)
+        done = self.journal.rows("SELECT COALESCE(SUM(qty),0) q FROM fills WHERE kind='sweep' AND ts>=?", (day,))[0]["q"]
+        room = S.max_usdt_per_day - done
+        if room <= 1:
+            return
+
+        def backoff(msg: str):
+            n = int(self.journal.get("sweep_failures", 0) or 0) + 1
+            wait = min(3600 * 2 ** (n - 1), 12 * 3600)
+            self.journal.set("sweep_failures", n)
+            self.journal.set("sweep_backoff_until", now + wait)
+            self.journal.event("sweep", f"Toman -> USDT not possible now ({msg}); retry in {wait / 3600:.0f} h")
+        try:
+            book = self.ex.orderbook("USDTTMN")
+            ask = book.best_ask
+            if not ask:
+                return backoff("no USDT/TMN offers")
+            usd = ((self.shared.get("nerkh_latest") or {}).get("prices") or {}).get("USD", {}).get("price")
+            if usd and ask > usd * (1 + S.max_premium_pct / 100):
+                return backoff(f"USDT at {ask:,.0f} is more than {S.max_premium_pct}% above the dollar ({usd:,.0f})")
+            fee = self.ex.taker_fee_rate("USDTTMN") or self.cfg.risk.fee_rate
+            m = self.data_ex.market("USDTTMN")
+            qty = round_down(min(free / (ask * (1 + self.cfg.risk.max_slippage_pct / 100) * (1 + fee)), room),
+                             m.amount_precision)
+            if qty * ask < max(S.min_order_tmn, self._min_order("USDTTMN")):
+                return
+            order = self._execute("USDTTMN", Side.BUY, qty, book)
+        except ExchangeError as e:
+            return backoff(str(e)[:120])
+        if order.executed_qty <= 0:
+            return backoff(f"order not filled ({order.status})")
+        self.journal.fill("USDTTMN", "BUY", order.executed_qty, order.avg_price,
+                          order.executed_quote * fee, order.client_id, "sweep", "idle Toman to USDT")
+        self.journal.set("sweep_failures", 0)
+        self.journal.event("sweep", f"converted {order.executed_quote:,.0f} Toman to {order.executed_qty} USDT "
+                                    f"@ {order.avg_price:,.0f}")
 
     def flatten(self, symbol: str | None = None) -> None:
         for s, p in self.journal.positions().items():
@@ -692,6 +1000,9 @@ class Engine:
     # ======================================================== housekeeping
     def housekeeping(self) -> None:
         L = self.cfg.learning
+        if (self.cfg.sweep.enabled and self.quote == "USDT" and not self.kill_file.exists()
+                and self._due("sweep", self.cfg.sweep.every_minutes * 60)):
+            self._sweep_toman()
         if (self.signals or self.macro) and self._due("signals_poll", self.cfg.signals.poll_minutes * 60):
             if self.signals:
                 self.signals.poll()
@@ -705,12 +1016,15 @@ class Engine:
                 self.journal.set("macro_view", self.macro.view())
         if self._due("regime", 3600):
             self._update_regime()
+        if self._due("context_feeds", 3600):
+            self.context.refresh()
         if self.nerkh and self.nerkh.enabled and self._due("nerkh_check", 300) and self.nerkh.due():
             self.nerkh.refresh()
         if L.enabled and L.post_mortem and self._due("post_mortem", 300):
             learning.write_post_mortems(self.journal, self.llm, L.max_lessons)
         if L.enabled and self._due("counterfactuals", 3600):
-            learning.score_counterfactuals(self.data_ex, self.journal, self.cfg)
+            learning.score_counterfactuals(self.data_ex, self.journal, self.cfg,
+                                           horizon_bars=self.cfg.learning.cf_horizon_bars)
         if L.enabled and self._due("optimize_check", 600) and not (
                 self._opt_thread and self._opt_thread.is_alive()):
             due = [s for s in self.cfg.symbols

@@ -73,7 +73,7 @@ class Journal:
     def _migrate(self) -> None:
         """Add columns introduced after a journal was first created."""
         added = {"channel_signals": [("parsed", "INTEGER DEFAULT 1"), ("text_hash", "TEXT")],
-                 "equity": [("account", "REAL"), ("usdt_tmn", "REAL")],
+                 "equity": [("account", "REAL"), ("usdt_tmn", "REAL"), ("unit", "TEXT"), ("btc_usdt", "REAL")],
                  "decisions": [("cf_done", "INTEGER DEFAULT 0"), ("cf_r", "REAL"), ("cf_exit", "TEXT")]}
         for table, cols in added.items():
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
@@ -104,7 +104,8 @@ class Journal:
 
     # ------------------------------------------------------------ positions
     def positions(self) -> dict[str, Position]:
-        return {r["symbol"]: Position(**json.loads(r["data"]))
+        known = set(Position.__dataclass_fields__)
+        return {r["symbol"]: Position(**{k: v for k, v in json.loads(r["data"]).items() if k in known})
                 for r in self.rows("SELECT * FROM positions")}
 
     def save_position(self, p: Position) -> None:
@@ -139,7 +140,8 @@ class Journal:
     def consecutive_losses(self) -> int:
         reset = self.get("loss_streak_reset_at", 0)
         n = 0
-        for r in self.rows("SELECT pnl FROM closed_trades WHERE closed_at>=? ORDER BY closed_at DESC", (reset,)):
+        for r in self.rows("SELECT pnl FROM closed_trades WHERE closed_at>=? AND strategy != 'core_trend' "
+                           "ORDER BY closed_at DESC", (reset,)):
             if r["pnl"] > 0:
                 break
             n += 1
@@ -156,9 +158,11 @@ class Journal:
         return cur.lastrowid
 
     def equity_point(self, equity: float, quote: float, account: float | None = None,
-                     usdt_tmn: float | None = None) -> None:
-        self.x("INSERT OR REPLACE INTO equity(ts,equity,quote,account,usdt_tmn) VALUES(?,?,?,?,?)",
-               (int(time.time()), equity, quote, account, usdt_tmn))
+                     usdt_tmn: float | None = None, unit: str | None = None,
+                     btc_usdt: float | None = None) -> None:
+        """``unit`` is the currency the amounts are in (NULL on old rows = Toman)."""
+        self.x("INSERT OR REPLACE INTO equity(ts,equity,quote,account,usdt_tmn,unit,btc_usdt) VALUES(?,?,?,?,?,?,?)",
+               (int(time.time()), equity, quote, account, usdt_tmn, unit, btc_usdt))
 
     def holdings_snapshot(self, rows: list[tuple[str, float, float, float]]) -> None:
         ts = int(time.time())
@@ -188,3 +192,43 @@ class Journal:
         self.x("""INSERT INTO active_params(symbol,strategy,params,since) VALUES(?,?,?,?)
                   ON CONFLICT(symbol) DO UPDATE SET strategy=excluded.strategy, params=excluded.params,
                   since=excluded.since""", (symbol, strategy, json.dumps(params), int(time.time())))
+
+    # ------------------------------------------------------------ migration
+    def migrate_quote(self, new_quote: str, dry_run: bool = True) -> list[str]:
+        """Switch a journal to another account currency (e.g. Toman -> USDT). History is kept;
+        rows are tagged by unit so charts stay continuous. Run with the agent stopped."""
+        old = self.get("quote") or (self.get("status") or {}).get("quote") or "TMN"
+        if old == new_quote:
+            return [f"journal already in {new_quote}: nothing to do"]
+        actions = []
+        for sym, p in self.positions().items():
+            if not sym.endswith(new_quote):
+                actions.append(f"drop position {sym} ({p.qty} @ {p.entry_price:,.2f}, {p.strategy}); "
+                               f"the coins stay in the account and the new setup takes them over")
+        peak = None
+        for r in self.rows("SELECT COALESCE(account, equity) v, usdt_tmn, unit FROM equity"):
+            unit = r["unit"] or "TMN"
+            v = r["v"]
+            if unit != new_quote:
+                if not r["usdt_tmn"]:
+                    continue
+                v = v / r["usdt_tmn"] if new_quote == "USDT" else v * r["usdt_tmn"]
+            peak = v if peak is None else max(peak, v)
+        actions.append(f"equity peak re-expressed in {new_quote}: {peak:,.2f}" if peak is not None
+                       else "no equity history to convert")
+        prefixes = ("last_bar:", "last_signal:", "last_optimize:", "core_", "stale:")
+        keys = [r["key"] for r in self.rows("SELECT key FROM kv")
+                if r["key"] in ("sod", "universe", "universe_prev", "status", "bench_start", "equity_peak")
+                or r["key"].startswith(prefixes)]
+        actions.append(f"reset {len(keys)} {old}-denominated state keys (day start, universe, last bars, ...)")
+        if dry_run:
+            return ["DRY RUN"] + actions
+        for sym in [s for s in self.positions() if not s.endswith(new_quote)]:
+            self.drop_position(sym)
+        for k in keys:
+            self.x("DELETE FROM kv WHERE key=?", (k,))
+        if peak is not None:
+            self.set("equity_peak", peak)
+        self.set("quote", new_quote)
+        self.event("migration", f"journal switched from {old} to {new_quote}: " + "; ".join(actions))
+        return actions

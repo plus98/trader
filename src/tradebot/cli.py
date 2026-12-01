@@ -7,6 +7,7 @@ import logging
 import os
 import sys
 import time
+from pathlib import Path
 
 from . import indicators as ind
 from . import learning
@@ -219,6 +220,66 @@ def cmd_rates(a):
                 print(f"  {k:<14}{v['price']:>18,.2f}   24h {v.get('change_24h_pct')}")
 
 
+def cmd_research(a):
+    """Backtest the core trend allocation on long daily history (Binance), the same rules the
+    live allocator uses. Every variant run is logged so data-mining is visible."""
+    from . import research as R
+    from .marketdata import shared_store
+    cfg = _cfg(a)
+    store = shared_store(cfg.data_dir)
+    weights = {}
+    for part in a.assets.split(","):
+        sym, w = part.split(":")
+        weights[sym.strip().upper()] = float(w)
+    series = {s: R.load_daily(s, start=a.start, cache_dir=Path(cfg.data_dir) / "research_cache") for s in weights}
+    days, closes = R.align(series)
+    first = next(i for i in range(len(days)) if all(closes[s][i] for s in weights))
+    start = first + max(a.sma, 200)
+    grid = [(n, b) for n in (50, 75, 100, 125, 150, 200) for b in (0, 1, 2, 3, 5)] if a.grid else [(a.sma, a.band)]
+    rows = []
+    for n, b in grid:
+        for cost in (0.002, 0.0045):
+            fn = R.core_weights_fn(closes, weights, n, b / 100, a.drift / 100)
+            rep = R.report(R.simulate(days, closes, fn, cost, start=start))
+            R.log_trial(store, "core", {"assets": weights, "sma": n, "band": b, "drift": a.drift}, rep, cost)
+            rows.append(((n, b, cost), rep))
+    hold_btc = R.report(R.simulate(days, closes, lambda i, w: {next(iter(weights)): 1.0}, 0.0, start=start))
+    mix = R.report(R.simulate(days, closes, lambda i, w: dict(weights) if (i % 30 == 0 or not w) else w,
+                              0.002, start=start))
+    trials = R.trial_count(store, "core")
+    main = [r for (k, r) in rows if k[2] == 0.002]
+    best = max(main, key=lambda r: r["sharpe"])
+    dsr = R.deflated_sharpe(best["daily_returns"], trials, [r["sharpe"] / (365 ** 0.5) for r in main])
+    out = {"assets": weights, "period": [str(R.dt.date.fromordinal(719163 + days[start])),
+                                         str(R.dt.date.fromordinal(719163 + days[-1]))],
+           "results": [{"sma": k[0], "band_pct": k[1], "cost_per_side": k[2],
+                        **{x: y for x, y in r.items() if x != "daily_returns"}} for k, r in rows],
+           "benchmarks": {"hold_first_asset": {x: y for x, y in hold_btc.items() if x != "daily_returns"},
+                          "hold_mix_monthly_rebalance": {x: y for x, y in mix.items() if x != "daily_returns"}},
+           "variants_tried_ever": trials, "deflated_sharpe_best": dsr}
+    if _out(out, a.json):
+        return
+    print(f"core trend: {weights}  {out['period'][0]} -> {out['period'][1]}  (gold = PAXG history)")
+    print(f"{'SMA':>4}{'band%':>6}{'cost':>7} | {'CAGR%':>6}{'maxDD%':>7}{'Sharpe':>7}{'trd/yr':>7} | per year")
+    for (n, b, c), r in rows:
+        yrs = " ".join(f"{y}:{v:+.0f}" for y, v in r["years"].items())
+        print(f"{n:>4}{b:>6}{c*100:>6.2f}% | {r['cagr_pct']:>6.1f}{r['max_dd_pct']:>7.1f}{r['sharpe']:>7.2f}"
+              f"{r['trades_per_year']:>7.1f} | {yrs}")
+    for name, r in (("hold first asset", hold_btc), ("hold the mix", mix)):
+        print(f"benchmark {name:<17}: CAGR {r['cagr_pct']}%  maxDD {r['max_dd_pct']}%  Sharpe {r['sharpe']}")
+    print(f"variants tried so far: {trials}; deflated Sharpe of the best: {dsr} "
+          f"(> 0.95 convincing, ~0.5 could be luck)")
+
+
+def cmd_migrate_quote(a):
+    cfg = _cfg(a)
+    j = Journal(cfg.data_path / "journal.db")
+    for line in j.migrate_quote(a.to.upper(), dry_run=a.dry_run):
+        print("-", line)
+    if a.dry_run:
+        print("(nothing changed; run again without --dry-run after backing up", cfg.data_path, ")")
+
+
 def cmd_dashboard(a):
     cfg = _cfg(a)
     from .dashboard.server import serve
@@ -276,6 +337,7 @@ def cmd_flatten(a):
     if not live:
         cfg.mode = "paper"
     from .engine import Engine
+    (cfg.data_path / "KILL").write_text(str(int(time.time())))   # or the core would buy straight back
     Engine(cfg, live=live).flatten(a.symbol)
     print("flatten requested; see `tradebot status`")
 
@@ -350,6 +412,17 @@ def main(argv=None):
     sp.add_argument("--no-dashboard", action="store_true")
     sp = add("review", cmd_review, "ask Claude to review a hypothetical entry now (1 call)")
     sp.add_argument("symbol")
+    sp = add("migrate-quote", cmd_migrate_quote, "switch a journal to another account currency (agent stopped)")
+    sp.add_argument("--to", default="USDT")
+    sp.add_argument("--dry-run", action="store_true")
+    sp = add("research", cmd_research, "backtest the core trend allocation on long daily history")
+    sp.add_argument("what", choices=["core"])
+    sp.add_argument("--assets", default="BTCUSDT:0.5,XAUTUSDT:0.3")
+    sp.add_argument("--sma", type=int, default=100)
+    sp.add_argument("--band", type=float, default=2)
+    sp.add_argument("--drift", type=float, default=10)
+    sp.add_argument("--start", default="2019-09-01")
+    sp.add_argument("--grid", action="store_true", help="SMA 50-200 x band 0-5% robustness grid")
     sp = add("rates", cmd_rates, "free-market USD, gold, coins (nerkh.io; max 6 calls/day)")
     sp.add_argument("--refresh", action="store_true", help="spend one nerkh.io call now (quota permitting)")
     add("dashboard", cmd_dashboard, "serve the read-only dashboard for a journal")

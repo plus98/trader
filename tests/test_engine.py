@@ -101,7 +101,9 @@ def test_kill_switch_and_stale_data_block(tmp_path, venue, monkeypatch):
     e2 = make_engine(tmp_path / "fresh", venue, FakeLLM())
     force_signal(e2, Action.BUY)
     e2.tick()
-    assert e2.journal.rows("SELECT detail FROM decisions")[0]["detail"] == "market data is stale"
+    assert not e2.journal.positions() and not e2.journal.rows("SELECT * FROM fills")
+    details = [r["detail"] for r in e2.journal.rows("SELECT detail FROM decisions")]
+    assert details in ([], ["market data is stale"])      # first sight waits for the next bar
     assert any("stale" in ev["message"] for ev in e2.journal.rows("SELECT message FROM events"))
 
 

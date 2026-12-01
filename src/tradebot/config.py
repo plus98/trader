@@ -71,6 +71,32 @@ class PortfolioCfg:
 
 
 @dataclass
+class CoreCfg:
+    """Core trend allocation (see allocator.py): hold each asset only while its daily close is
+    above its SMA (with a hysteresis band); the rest stays in the quote currency."""
+    enabled: bool = False
+    assets: dict = field(default_factory=lambda: {"BTCUSDT": 0.5, "XAUTUSDT": 0.3})
+    sma: int = 100
+    band_pct: float = 2.0
+    drift_pct: float = 10.0              # rebalance when a weight is this many points off target
+    catastrophic_stop_pct: float = 25.0  # backstop only; the trend rule is the normal exit
+    max_spread_pct: float = 1.0          # gold trades with ~0.5% spread
+    satellite_max_pct: float = 20.0      # share of equity the breakout satellite may use
+    dry_run: bool = False                # log the orders it would place, place none
+
+
+@dataclass
+class SweepCfg:
+    """Move idle Toman into USDT (BUY on USDTTMN). Halts/caps by the central bank are expected:
+    a failed sweep backs off and retries later."""
+    enabled: bool = False
+    min_order_tmn: float = 100_000
+    max_usdt_per_day: float = 1_000
+    every_minutes: float = 60
+    max_premium_pct: float = 3.0         # skip if USDT costs this much more than the free-market dollar
+
+
+@dataclass
 class UniverseCfg:
     """Scan every market; trade only the liquid ones. ``symbols`` stay as the always-managed core."""
     enabled: bool = True
@@ -115,6 +141,8 @@ class LearningCfg:
     min_test_trades: int = 5
     min_wf_efficiency: float = 0.3       # test score / train score; lower = likely overfit
     post_mortem: bool = True             # Claude writes a lesson after each closed trade
+    auto_adopt: bool = True              # optimizer may switch live params (False = leaderboard only)
+    cf_horizon_bars: int = 72            # bars after which a vetoed/unselected signal is scored
     max_lessons: int = 25
 
 
@@ -146,6 +174,8 @@ class Config:
     llm: LLMCfg = field(default_factory=LLMCfg)
     portfolio: PortfolioCfg = field(default_factory=PortfolioCfg)
     universe: UniverseCfg = field(default_factory=UniverseCfg)
+    core: CoreCfg = field(default_factory=CoreCfg)
+    sweep: SweepCfg = field(default_factory=SweepCfg)
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
@@ -198,6 +228,10 @@ def load_config(path: str | Path | None) -> Config:
     cfg = _build(Config, raw)
     if cfg.mode not in ("paper", "live"):
         raise ValueError("mode must be 'paper' or 'live'")
+    if cfg.core.enabled:
+        total = sum(cfg.core.assets.values()) + cfg.core.satellite_max_pct / 100
+        if total > 1.0001:
+            raise ValueError(f"core weights + satellite_max_pct exceed 100% ({total:.0%})")
     if cfg.llm.backend not in ("auto", "subscription", "api"):
         raise ValueError("llm.backend must be auto, subscription or api")
     if cfg.review.on_error not in ("reject", "approve"):

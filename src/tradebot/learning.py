@@ -129,8 +129,11 @@ def optimize(ex: Exchange, journal: Journal, cfg: Config, symbol: str,
         elif t.score < cur_test.score + L.min_improvement:
             reason = f"challenger {t.score:.2f} does not beat current {cur_test.score:.2f} by {L.min_improvement}"
         else:
-            adopted, reason = True, f"{name} beat current out of sample ({t.score:.2f} vs {cur_test.score:.2f})"
-            journal.set_active_params(symbol, name, params)
+            adopted = cfg.learning.auto_adopt
+            reason = (f"{name} beat current out of sample ({t.score:.2f} vs {cur_test.score:.2f})"
+                      + ("" if adopted else " - leaderboard only (learning.auto_adopt is off)"))
+            if adopted:
+                journal.set_active_params(symbol, name, params)
         journal.x("""INSERT INTO optimizations(ts,symbol,strategy,old_params,new_params,old_score,new_score,
                      adopted,detail) VALUES(?,?,?,?,?,?,?,?,?)""",
                   (int(now), symbol, name, json.dumps({"strategy": cur_name, "params": cur_params}),
@@ -210,7 +213,8 @@ def simulate_r(bars, entry: float, stop: float, tp: float | None) -> tuple[float
 def calibration(journal: Journal) -> dict:
     v = journal.rows("SELECT COUNT(*) n, AVG(cf_r) avg_r, SUM(cf_r>0) would_win FROM decisions "
                      "WHERE outcome='vetoed' AND cf_done=1 AND cf_r IS NOT NULL")[0]
-    a = journal.rows("SELECT COUNT(*) n, AVG(r_multiple) avg_r, SUM(pnl>0) wins FROM closed_trades")[0]
+    a = journal.rows("SELECT COUNT(*) n, AVG(r_multiple) avg_r, SUM(pnl>0) wins FROM closed_trades "
+                     "WHERE strategy != 'core_trend'")[0]
     ns = journal.rows("SELECT COUNT(*) n, AVG(cf_r) avg_r FROM decisions "
                       "WHERE outcome='not_selected' AND cf_done=1 AND cf_r IS NOT NULL")[0]
     return {
