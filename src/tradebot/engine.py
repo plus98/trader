@@ -19,6 +19,8 @@ import threading
 import time
 import uuid
 from datetime import datetime, timezone
+
+import httpx
 from pathlib import Path
 
 from . import indicators as ind
@@ -29,6 +31,7 @@ from .exchange.base import TIMEFRAMES, closed_only
 from .journal import Journal
 from .llm import LLMError, make_llm, review_trade
 from .models import Action, OrderBook, Position, Side
+from .portfolio import estimate_fill, plan_funding, trend_score
 from .risk import RiskManager, round_down
 from .signals import SignalService, build_sources
 from .strategies import build
@@ -61,7 +64,8 @@ class Engine:
             self.ex = self.data_ex
         else:
             self.ex = PaperExchange(self.data_ex, self.quote, cfg.paper_starting_quote,
-                                    cfg.risk.fee_rate, cfg.data_path / "paper_balances.json")
+                                    cfg.risk.fee_rate, cfg.data_path / "paper_balances.json",
+                                    starting_balances=cfg.paper_starting_balances)
         self.risk = RiskManager(cfg.risk)
         need_llm = cfg.review.enabled or cfg.signals.enabled or cfg.learning.post_mortem
         L = cfg.llm
@@ -81,6 +85,8 @@ class Engine:
         self.kill_file = cfg.data_path / "KILL"
         self._timers: dict[str, float] = {}
         self._opt_thread: threading.Thread | None = None
+        self._snaps: dict[str, dict] = {}        # latest indicator snapshot per symbol
+        self._funding_books: dict[str, OrderBook] = {}
         self.stop_event = threading.Event()
 
     # ================================================================ loop
@@ -123,6 +129,13 @@ class Engine:
             b = bal.get(markets[s].base)
             if b and b.total > 0:
                 equity += b.total * (books[s].best_bid or markets[s].last_price)
+        self._funding_books = {}
+        for a in self.cfg.portfolio.funding_assets:
+            fs = f"{a}{self.quote}"
+            b = bal.get(a)
+            if fs in markets and fs not in self.cfg.symbols and b and b.total > 0:
+                self._funding_books[fs] = self.ex.orderbook(fs)
+                equity += b.total * (self._funding_books[fs].best_bid or markets[fs].last_price)
         self.journal.equity_point(equity, quote_total)
         peak = max(self.journal.get("equity_peak", equity), equity)
         self.journal.set("equity_peak", peak)
@@ -189,15 +202,21 @@ class Engine:
         new_bar = self.journal.get(f"last_bar:{symbol}") != last.ts
         atr_now = ind.atr(candles)[-1]
         snap = ind.snapshot(candles)
-        st.update({"last_bar": last.ts, "stale": stale, "indicators": snap})
+        self._snaps[symbol] = snap
+        st.update({"last_bar": last.ts, "stale": stale, "indicators": snap,
+                   "trend_score": trend_score(snap)})
         if stale and self._due(f"stale:{symbol}", 3600):
             self.journal.event("data", f"{symbol}: newest closed bar is from "
                                        f"{datetime.fromtimestamp(last.ts, tz=timezone.utc):%Y-%m-%d %H:%M} UTC "
                                        f"- market data looks stale, entries paused", "warning")
 
         pos = self.journal.positions().get(symbol)
+        adopted_now = False
+        if pos is None and self.cfg.portfolio.adopt_holdings:
+            pos = self._maybe_adopt(symbol, m, book, ctx["balances"], atr_now)
+            adopted_now = pos is not None
         if pos:
-            if new_bar:
+            if new_bar and not adopted_now:  # a fresh adoption keeps its wider initial stop
                 self.risk.update_trailing(pos, last.high, atr_now)
                 self.journal.save_position(pos)
             bid = book.best_bid
@@ -245,6 +264,8 @@ class Engine:
             block = "market closed"
         elif (book.spread_pct or 99) > self.cfg.risk.max_spread_pct:
             block = f"spread {book.spread_pct:.2f}% > {self.cfg.risk.max_spread_pct}%"
+        elif 0 < m.quote_volume_24h < self.cfg.portfolio.min_volume_24h_quote:
+            block = f"24h volume {m.quote_volume_24h:,.0f} below liquidity floor"
         else:
             block = self.risk.circuit_breaker(
                 equity_start_of_day=ctx["sod_equity"],
@@ -266,15 +287,30 @@ class Engine:
                                                    consecutive_losses=cons_losses,
                                                    trades_since_param_change=since_change)
         entry_px = book.best_ask or last.close
-        size = self.risk.size_entry(equity=ctx["equity"], free_quote=ctx["free_quote"], price=entry_px,
+        plan = self._funding_plan(symbol, snap, ctx, fee_rate)
+        size = self.risk.size_entry(equity=ctx["equity"], free_quote=plan.available, price=entry_px,
                                     atr=atr_now, amount_precision=m.amount_precision,
                                     fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
+        if size.ok:  # now plan only what this size needs
+            need = size.notional * (1 + fee_rate + self.cfg.risk.max_slippage_pct / 100)
+            plan = self._funding_plan(symbol, snap, ctx, fee_rate, needed=need)
+            if plan.available < need * 0.98:
+                size = self.risk.size_entry(equity=ctx["equity"], free_quote=plan.available, price=entry_px,
+                                            atr=atr_now, amount_precision=m.amount_precision,
+                                            fee_rate=fee_rate, min_notional=m.min_notional, risk_mult=mult)
         if not size.ok:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked", size.reason)
+            return st
+        _, slip, filled = estimate_fill(book, Side.BUY, size.qty)
+        if filled < 0.999 or slip > self.cfg.risk.max_slippage_pct:
+            self.journal.decision(symbol, strat.name, "BUY", sig.reason, "risk_blocked",
+                                  f"order book too thin: est. slippage {slip:.2f}%, fillable {filled:.0%}")
             return st
 
         context = self._review_context(symbol, strat, sig, origin, candles, snap, book, m, size,
                                        entry_px, ctx, mult, mult_why)
+        context["funding_plan"] = plan.to_dict()
+        context["estimated_entry_slippage_pct"] = slip
         # -------- Claude review
         review = None
         if self.cfg.review.enabled:
@@ -295,8 +331,82 @@ class Engine:
 
         did = self.journal.decision(symbol, strat.name, "BUY", sig.reason, "approved", size.reason,
                                     review, context)
-        self._enter(symbol, size, book, strat.name, did, sig.reason)
+        self._fund(plan)
+        self._enter(symbol, size, self.ex.orderbook(symbol), strat.name, did, sig.reason)
         return st
+
+    # ============================================================ portfolio
+    def _maybe_adopt(self, symbol, m, book, bal, atr_now) -> Position | None:
+        """Coins already in the account become managed positions (wider stop, no target)."""
+        b = bal.get(m.base)
+        bid = book.best_bid
+        if not b or not bid or not atr_now:
+            return None
+        qty = round_down(b.free, m.amount_precision)
+        if qty * bid < max(self.cfg.risk.min_order_quote, m.min_notional):
+            return None
+        stop = bid - self.cfg.portfolio.adopted_stop_atr_mult * atr_now
+        pos = Position(symbol=symbol, qty=qty, entry_price=bid, stop=stop, take_profit=None,
+                       highest=bid, opened_at=int(time.time()), strategy="adopted",
+                       risk_per_unit=bid - stop)
+        self.journal.save_position(pos)
+        self.journal.event("portfolio", f"adopted existing {qty} {m.base} (~{qty * bid:,.0f} {m.quote}) "
+                                        f"as a managed position, stop {stop:,.0f}")
+        return pos
+
+    def _funding_plan(self, symbol, snap, ctx, fee_rate, needed: float | None = None):
+        P = self.cfg.portfolio
+        bal = ctx["balances"]
+        funding = []
+        for fs, fb in self._funding_books.items():
+            m = self.data_ex.market(fs)
+            b = bal.get(m.base)
+            if b and fb.best_bid:
+                funding.append({"symbol": fs, "base_free": b.free, "bid": fb.best_bid,
+                                "amount_precision": m.amount_precision})
+        rotation = []
+        if P.rotation:
+            for s, p in self.journal.positions().items():
+                if s == symbol or s not in self._snaps:
+                    continue
+                m = self.data_ex.market(s)
+                b = bal.get(m.base)
+                bid = self._snaps[s].get("close")
+                if b and bid:
+                    rotation.append({"symbol": s, "base_free": min(b.free, p.qty), "bid": bid,
+                                     "amount_precision": m.amount_precision,
+                                     "score": trend_score(self._snaps[s])})
+        # exposure cap: how much more may be invested in total
+        invested = sum(p.qty * (self._snaps.get(s, {}).get("close") or p.entry_price)
+                       for s, p in self.journal.positions().items())
+        room = ctx["equity"] * P.max_capital_pct / 100 - invested
+        if needed is None:
+            needed = float("inf")
+        plan = plan_funding(needed_quote=needed, free_quote=ctx["free_quote"], funding=funding,
+                            rotation=rotation, fee_rate=fee_rate,
+                            min_order_quote=self.cfg.risk.min_order_quote, buy_score=trend_score(snap),
+                            rotation_margin=P.rotation_margin)
+        rot = sum(l.est_quote for l in plan.legs if l.kind == "rotation")
+        cap = room + rot
+        if plan.available > cap:
+            plan.free_quote = max(0.0, plan.free_quote - (plan.available - cap))
+        return plan
+
+    def _fund(self, plan) -> None:
+        for leg in plan.legs:
+            book = self.ex.orderbook(leg.symbol)
+            if leg.kind == "rotation":
+                pos = self.journal.positions().get(leg.symbol)
+                if pos:
+                    self._exit(leg.symbol, pos, f"rotation ({leg.note})", book, qty=leg.qty)
+                continue
+            order = self._execute(leg.symbol, Side.SELL, leg.qty, book)
+            if order.executed_qty > 0:
+                fee = order.executed_quote * (self.ex.taker_fee_rate(leg.symbol) or self.cfg.risk.fee_rate)
+                self.journal.fill(leg.symbol, "SELL", order.executed_qty, order.avg_price, fee,
+                                  order.client_id, "funding", "raise quote for entry")
+                self.journal.event("portfolio", f"sold {order.executed_qty} {leg.symbol} "
+                                                f"@ {order.avg_price:,.2f} to fund an entry")
 
     def _trusted_channel_call(self, asset: str) -> str | None:
         for o in self.signals.opinions_for(asset, self.cfg.signals.max_age_hours):
@@ -345,7 +455,7 @@ class Engine:
         if ref is None:
             raise ExchangeError(f"{symbol}: empty order book")
         limit = ref * (1 + slip) if side == Side.BUY else ref * (1 - slip)
-        cid = f"tb{uuid.uuid4().hex[:18]}"
+        cid = f"TB{uuid.uuid4().hex[:18].upper()}"  # Wallex allows only A-Z, 0-9 and _
         order = self.ex.place_limit_order(symbol, side, qty, limit, cid)
         deadline = time.time() + self.cfg.execution.fill_timeout_seconds
         while order.active and time.time() < deadline:
@@ -359,7 +469,18 @@ class Engine:
 
     def _enter(self, symbol: str, size, book: OrderBook, strategy: str, decision_id: int, why: str):
         m = self.data_ex.market(symbol)
-        order = self._execute(symbol, Side.BUY, size.qty, book)
+        fee_rate = self.ex.taker_fee_rate(symbol) or self.cfg.risk.fee_rate
+        free = (self.ex.balances().get(self.quote) or type("B", (), {"free": 0.0})()).free
+        ask = book.best_ask or size.notional / size.qty
+        afford = round_down(free / (ask * (1 + fee_rate + self.cfg.risk.max_slippage_pct / 100)),
+                            m.amount_precision)
+        qty = min(size.qty, afford)
+        if qty * ask < max(self.cfg.risk.min_order_quote, m.min_notional):
+            self.journal.event("execution", f"{symbol}: only {free:,.0f} {self.quote} free after funding; "
+                                            f"entry skipped", "warning")
+            self.journal.x("UPDATE decisions SET outcome='not_filled' WHERE id=?", (decision_id,))
+            return
+        order = self._execute(symbol, Side.BUY, qty, book)
         if order.executed_qty <= 0:
             self.journal.event("execution", f"{symbol}: entry not filled ({order.status})", "warning")
             self.journal.x("UPDATE decisions SET outcome='not_filled' WHERE id=?", (decision_id,))
@@ -384,10 +505,11 @@ class Engine:
         self.journal.event("trade", f"BUY {qty} {symbol} @ {px:,.2f} stop {size.stop:,.2f}"
                                     + (f" tp {tp:,.2f}" if tp else ""))
 
-    def _exit(self, symbol: str, pos: Position, reason: str, book: OrderBook):
+    def _exit(self, symbol: str, pos: Position, reason: str, book: OrderBook, qty: float | None = None):
         m = self.data_ex.market(symbol)
         b = self.ex.balances().get(m.base)
-        qty = round_down(min(pos.qty, b.free if b else 0.0), m.amount_precision)
+        qty = round_down(min(pos.qty if qty is None else qty, pos.qty, b.free if b else 0.0),
+                         m.amount_precision)
         if qty <= 0:
             self.journal.event("execution", f"{symbol}: nothing to sell; dropping position", "warning")
             self.journal.drop_position(symbol)
@@ -459,6 +581,23 @@ class Engine:
         e50, e200 = ind.ema(cl, 50)[-1], ind.ema(cl, 200)[-1] if len(cl) >= 200 else None
         trend = "bull" if e50 and cl[-1] > e50 and (e200 is None or e50 > e200) else \
                 "bear" if e50 and cl[-1] < e50 and (e200 is None or e50 < e200) else "chop"
-        self.journal.set("regime", {"btc_usdt_trend": trend, "btc_close": cl[-1],
-                                    "btc_ema50": round(e50 or 0, 2),
-                                    "btc_ema200": round(e200, 2) if e200 else None, "ts": int(now)})
+        regime = {"btc_usdt_trend": trend, "btc_close": cl[-1], "btc_ema50": round(e50 or 0, 2),
+                  "btc_ema200": round(e200, 2) if e200 else None, "ts": int(now)}
+        regime.update(self._usdt_premium())
+        self.journal.set("regime", regime)
+
+    def _usdt_premium(self) -> dict:
+        """Toman price of USDT on this venue vs Nobitex (largest Iranian exchange). A rich local
+        premium means TMN prices are inflated relative to global ones."""
+        try:
+            local = self.data_ex.markets().get("USDTTMN")
+            r = httpx.get("https://apiv2.nobitex.ir/market/stats",
+                          params={"srcCurrency": "usdt", "dstCurrency": "rls"}, timeout=10,
+                          headers={"User-Agent": "tradebot/0.1"}).json()
+            nob = float(r["stats"]["usdt-rls"]["latest"]) / 10   # Nobitex REST is in Rial
+            if local and nob:
+                return {"usdt_tmn_here": local.last_price, "usdt_tmn_nobitex": nob,
+                        "usdt_premium_vs_nobitex_pct": round((local.last_price / nob - 1) * 100, 3)}
+        except Exception as e:
+            log.info("usdt premium unavailable: %s", e)
+        return {}

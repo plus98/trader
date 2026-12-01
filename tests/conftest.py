@@ -22,7 +22,8 @@ def trend_candles(n: int, start: float = 100.0, drift: float = 0.002, amp: float
 class FakeVenue(Exchange):
     name = "fake"
 
-    def __init__(self, candles=None, spread=0.001, **_):
+    def __init__(self, candles=None, spread=0.001, depth=1e9, **_):
+        self.depth = depth
         self.c = candles or trend_candles(600)
         self.spread = spread
         self.now_price = self.c[-1].close
@@ -37,7 +38,7 @@ class FakeVenue(Exchange):
 
     def orderbook(self, symbol):
         p = self.now_price
-        return OrderBook(bids=[(p * (1 - self.spread / 2), 100.0)], asks=[(p * (1 + self.spread / 2), 100.0)])
+        return OrderBook(bids=[(p * (1 - self.spread / 2), self.depth)], asks=[(p * (1 + self.spread / 2), self.depth)])
 
     def balances(self):
         return {}

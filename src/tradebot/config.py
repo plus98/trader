@@ -59,6 +59,17 @@ class ReviewCfg:
 
 
 @dataclass
+class PortfolioCfg:
+    adopt_holdings: bool = True          # coins already held (>= min order) become managed positions
+    adopted_stop_atr_mult: float = 3.0   # wider stop for adopted holdings than for fresh entries
+    funding_assets: list = field(default_factory=lambda: ["USDT"])  # sold for quote when needed
+    rotation: bool = True                # may sell a weaker open position to buy a stronger coin
+    rotation_margin: float = 0.02        # buy coin's trend score must beat the sold one's by this
+    max_capital_pct: float = 100.0       # total exposure cap (% of equity)
+    min_volume_24h_quote: float = 1e8    # liquidity floor for entries (quote currency)
+
+
+@dataclass
 class LLMCfg:
     backend: str = "auto"                # auto | subscription (claude CLI) | api (ANTHROPIC_API_KEY)
     max_calls_per_day: int = 60          # safety valve; reviews keep the last 20% for themselves
@@ -110,10 +121,12 @@ class Config:
     execution: ExecutionCfg = field(default_factory=ExecutionCfg)
     review: ReviewCfg = field(default_factory=ReviewCfg)
     llm: LLMCfg = field(default_factory=LLMCfg)
+    portfolio: PortfolioCfg = field(default_factory=PortfolioCfg)
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
     paper_starting_quote: float = 100_000_000
+    paper_starting_balances: dict = field(default_factory=dict)  # e.g. {BTC: 0.0025, USDT: 7.7, TMN: 6607}
     data_dir: str = "data"
 
     @property

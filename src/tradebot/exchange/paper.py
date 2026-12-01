@@ -17,12 +17,14 @@ class PaperExchange(Exchange):
     name = "paper"
 
     def __init__(self, data: Exchange, quote_asset: str, starting_quote: float,
-                 fee_rate: float, state_file: Path | None = None):
+                 fee_rate: float, state_file: Path | None = None,
+                 starting_balances: dict | None = None):
         self.data = data
         self.fee_rate = fee_rate
         self.state_file = state_file
         self._orders: dict[str, Order] = {}
-        self._bal: dict[str, float] = {quote_asset: starting_quote}
+        self._bal: dict[str, float] = ({k: float(v) for k, v in starting_balances.items()}
+                                       if starting_balances else {quote_asset: starting_quote})
         if state_file and state_file.exists():
             self._bal = json.loads(state_file.read_text())["balances"]
 

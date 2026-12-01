@@ -54,12 +54,39 @@ through the Claude Code CLI (`claude -p`, logged in once with `claude`). Either 
 
 `tradebot review BTCTMN` asks Claude about a hypothetical entry right now (one call).
 
+## Portfolio mode (manage what is already in the account)
+
+With `portfolio.adopt_holdings: true` the agent manages the whole account, not just cash:
+
+* coins already held on a traded market (worth >= `min_order_quote`) are **adopted** as positions
+  with a wider stop (`adopted_stop_atr_mult`, default 3 ATR) and the usual trailing stop;
+* when an approved entry needs more Toman than is free, it first sells `funding_assets`
+  (e.g. USDT), then - with `rotation: true` - part of the **weakest** open position, but only if
+  its trend score is lower than the coin being bought by `rotation_margin`;
+* the funding plan is part of what Claude reviews, so Claude can veto a rotation;
+* before every entry the real order book is walked; thin books (slippage above
+  `max_slippage_pct`) and illiquid markets (`min_volume_24h_quote`) are skipped.
+
+Wallex's instant-exchange (OTC) desk is *not* used: measured on 2026-12-01 its quotes were
+0.75-1.5% worse than the order book on each side, vs. a 0.30% taker fee on TMN spot pairs.
+
+## Running unattended
+
+```bash
+tmux new -d -s tradebot scripts/run_live.sh   # restarts the agent 30 s after any exit
+tmux attach -t tradebot                       # watch (detach: Ctrl-b d)
+.venv/bin/tradebot kill --mode live           # stop new entries (stops still protect positions)
+tmux kill-session -t tradebot                 # stop everything
+```
+Logs: `data/logs/live.log`. Dashboard: http://127.0.0.1:8765 (use an SSH tunnel from elsewhere).
+
 ## What each part does
 
 | Part | File | Notes |
 |---|---|---|
 | Venue adapters | `exchange/` | `wallex.py` (verified against the live public API), `paper.py` (real prices, simulated fills). Registry in `base.py`. |
 | Strategies | `strategies/library.py` | EMA cross, RSI reversion, Donchian breakout, MACD trend, Bollinger reversion, Ensemble vote. Each declares a `param_space` for the optimizer. |
+| Portfolio | `portfolio.py` | Adoption, funding plan (cash first, then rotation out of the weakest position), order-book slippage estimate, trend score. |
 | Risk | `risk.py` | ATR stops, fixed-fractional sizing, hard order cap, daily loss limit, trade-count limit, losing-streak pause, stepped drawdown de-risking, probation for new params. Stops only move up. |
 | Claude | `llm.py` | Backends (subscription CLI / API) behind a metered wrapper with a daily budget. Entry review (approve/reject + confidence), batched channel-post parser (Persian aware), post-mortem lessons. JSON-schema outputs. |
 | Signals | `signals/` | Sources: JSONL inbox (works now), Telegram (Telethon), Bale bot. Each call is scored against real prices; reliability uses a Beta(2,2) prior. |

@@ -47,6 +47,15 @@ review:                           # Claude reviews every ENTRY (never exits); ca
   min_confidence: 0.6
   on_error: reject                # if Claude is unreachable: reject (safe) or approve
 
+portfolio:                        # manage coins already in the account
+  adopt_holdings: true            # existing coins (>= min order) become managed positions
+  adopted_stop_atr_mult: 3.0      # wider stop for holdings that were investments, not signals
+  funding_assets: [USDT]          # sold for Toman when an approved entry needs cash
+  rotation: true                  # may sell a weaker position to buy a stronger coin
+  rotation_margin: 0.02
+  max_capital_pct: 100
+  min_volume_24h_quote: 100000000
+
 llm:                              # how Claude is reached
   backend: auto                   # auto = API key if set, else your subscription via the `claude` CLI
   max_calls_per_day: 60           # safety valve; entry reviews keep the last 20% for themselves
@@ -82,4 +91,5 @@ dashboard:                        # read-only; open http://127.0.0.1:8765
   port: 8765
 
 paper_starting_quote: 100000000   # 100M Toman of play money
+# paper_starting_balances: {TMN: 300000, BTC: 0.0025, USDT: 7}   # rehearse with your real mix
 data_dir: data

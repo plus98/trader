@@ -59,6 +59,12 @@ The agent lives in `src/tradebot/`. Everything goes through the CLI:
 | Claude's opinion on entering now (1 call) | `tradebot review SYMBOL` |
 | add a channel post by hand | `tradebot signals-add "@channel" "text"` |
 
+## Live operation (the agent may already be running)
+- It runs in tmux session `tradebot` via `scripts/run_live.sh`; check with `tmux ls`.
+- Health: `tradebot status --mode live --json` (status.ts fresh = alive), logs in `data/logs/live.log`.
+- The user granted full autonomy for the funds already on the account; still never change risk
+  caps, raise budgets, or move money off the exchange without being asked.
+
 ## Defaults
 
 | Setting | Default | Where |
