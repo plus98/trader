@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
-  ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Ban, ExternalLink, ShieldAlert, TrendingDown, TrendingUp,
+  Activity as ActivityIcon, ArrowDownLeft, ArrowLeftRight, ArrowUpRight, Ban, Bot, ChevronDown, ExternalLink,
+  ShieldAlert, Sparkles, TrendingDown, TrendingUp,
 } from 'lucide-react'
 import { Area, AreaChart, CartesianGrid, Line, XAxis, YAxis } from 'recharts'
 
@@ -23,13 +24,19 @@ type Activity = {
 }
 type Summary = {
   now: number; unit: 'USDT' | 'TMN'
-  agents: { id: string; capital: number | null; alive: boolean; paused: boolean; mode: string; last_seen: number }[]
+  agents: { id: string; capital: number | null; alive: boolean; paused: boolean; mode: string; last_seen: number
+            markets_tracked?: number; markets_eligible?: number; trends?: Record<string, boolean | null>
+            drawdown_pct?: number | null }[]
   markets: string[]
   capital: { points: [number, number][]; start: number | null; end: number | null; change: number | null
              change_pct: number | null; benchmark_hold_btc: [number, number][] }
   stats: { trades: number; buys: number; sells: number; realized: number; fees: number; converts: number }
   activity: Activity[]
   holdings: { agent: string; asset: string; qty: number; value: number }[]
+  llm: { calls: number; failed: number; cost: number | null; cost_usd: number; per_day: number | null
+         input_tokens: number; output_tokens: number
+         by_purpose: { purpose: string; calls: number; cost: number | null; cost_usd: number }[] }
+  events: { ts: number; level: string; kind: string; message: string; agent: string }[]
 }
 
 const TOGGLE = 'px-3 data-[state=on]:bg-primary data-[state=on]:text-primary-foreground'
@@ -117,6 +124,10 @@ export default function App() {
         <>
           <CapitalCard data={data} unit={unit} range={range} market={market} />
           <Stats data={data} unit={unit} range={range} />
+          <div className="grid gap-4 md:grid-cols-2">
+            <StatusCard data={data} multiAgent={multiAgent} />
+            <ClaudeCard data={data} unit={unit} range={range} />
+          </div>
           <div className="grid gap-4 md:grid-cols-5">
             <ActivityCard className="md:col-span-3" items={data.activity} unit={unit} multiAgent={multiAgent} />
             <HoldingsCard className="md:col-span-2" data={data} unit={unit} multiAgent={multiAgent} />
@@ -360,6 +371,132 @@ function HoldingsCard({ data, unit, multiAgent, className }: { data: Summary; un
             </div>
           )
         })}
+      </CardContent>
+    </Card>
+  )
+}
+
+// ------------------------------------------------------------------ agent status
+const fa = (n: number) => new Intl.NumberFormat('fa-IR').format(n)
+const EVENT_FA: Record<string, string> = {
+  engine: 'موتور', trade: 'معامله', core: 'هسته', universe: 'بازارها', sweep: 'تبدیل تومان', experiment: 'آزمایش',
+  exchange: 'صرافی', learning: 'یادگیری', signals: 'سیگنال', macro: 'اخبار', portfolio: 'سبد', migration: 'انتقال',
+}
+
+function StatusCard({ data, multiAgent }: { data: Summary; multiAgent: boolean }) {
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-2 text-base"><Bot className="size-4" /> وضعیت عامل</CardTitle>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {data.agents.map((a) => {
+          const state = !a.alive ? ['قطع است', 'bg-red-500', 'text-red-600 dark:text-red-400']
+            : a.paused ? ['کار می‌کند، ورود جدید متوقف', 'bg-amber-500', 'text-amber-600 dark:text-amber-400']
+            : ['در حال کار', 'bg-emerald-500', 'text-emerald-600 dark:text-emerald-400']
+          const trends = Object.entries(a.trends ?? {})
+          return (
+            <div key={a.id} className="space-y-2">
+              <div className="flex items-center gap-2">
+                <span className={cn('relative flex size-2.5')}>
+                  {a.alive && !a.paused && <span className="absolute inline-flex size-full animate-ping rounded-full bg-emerald-400 opacity-60" />}
+                  <span className={cn('relative inline-flex size-2.5 rounded-full', state[1])} />
+                </span>
+                <span className={cn('font-bold', state[2])}>{state[0]}</span>
+                {multiAgent && <Badge variant="outline">{agentName(a.id)}</Badge>}
+                <span className="ms-auto text-xs text-muted-foreground">
+                  {a.last_seen ? `آخرین گزارش ${ago(a.last_seen)}` : 'هنوز گزارشی نداده'}
+                </span>
+              </div>
+              <dl className="grid grid-cols-2 gap-x-4 gap-y-1.5 text-sm">
+                <dt className="text-muted-foreground">حالت</dt>
+                <dd>{a.mode === 'live' ? 'معامله با پول واقعی' : 'آزمایشی (بدون پول واقعی)'}</dd>
+                {a.markets_eligible != null && <>
+                  <dt className="text-muted-foreground">بازارهای قابل معامله</dt>
+                  <dd className="tabular-nums">{fa(a.markets_eligible)} از {fa(a.markets_tracked ?? 0)} بازار</dd>
+                </>}
+                {trends.length > 0 && <>
+                  <dt className="text-muted-foreground">روند هسته</dt>
+                  <dd className="flex flex-wrap gap-1">
+                    {trends.map(([asset, on]) => (
+                      <Badge key={asset} variant={on ? 'default' : 'secondary'} className="font-normal">
+                        {assetName(asset)}: {on ? 'صعودی، نگه‌داری' : 'نزولی، در تتر'}
+                      </Badge>
+                    ))}
+                  </dd>
+                </>}
+                {a.drawdown_pct != null && <>
+                  <dt className="text-muted-foreground">فاصله از بیشترین سرمایه</dt>
+                  <dd className="tabular-nums">{pct(-a.drawdown_pct)}</dd>
+                </>}
+              </dl>
+            </div>
+          )
+        })}
+        {data.events.length > 0 && (
+          <details className="group rounded-lg border px-3 py-2 text-sm">
+            <summary className="flex cursor-pointer list-none items-center gap-1.5 text-muted-foreground">
+              <ActivityIcon className="size-3.5" /> آخرین رویدادها
+              <ChevronDown className="ms-auto size-4 transition-transform group-open:rotate-180" />
+            </summary>
+            <ul className="mt-2 space-y-1.5">
+              {data.events.map((e, i) => (
+                <li key={i} className="flex items-baseline gap-2 text-xs">
+                  <span className="shrink-0 text-muted-foreground">{ago(e.ts)}</span>
+                  <Badge variant={e.level === 'error' ? 'destructive' : 'outline'} className="shrink-0 font-normal">
+                    {EVENT_FA[e.kind] ?? e.kind}
+                  </Badge>
+                  <span dir="ltr" className="truncate text-start" title={e.message}>{e.message}</span>
+                </li>
+              ))}
+            </ul>
+          </details>
+        )}
+      </CardContent>
+    </Card>
+  )
+}
+
+// ------------------------------------------------------------------ Claude cost
+const PURPOSE_FA: Record<string, string> = {
+  review: 'بررسی ورود به معامله', macro: 'تحلیل کانال‌های خبری', signals: 'خواندن سیگنال کانال‌ها',
+  lesson: 'درس‌گرفتن از معاملات',
+}
+
+function ClaudeCard({ data, unit, range }: { data: Summary; unit: Unit; range: string }) {
+  const l = data.llm
+  const max = Math.max(...l.by_purpose.map((p) => p.cost_usd), 1e-9)
+  return (
+    <Card>
+      <CardHeader className="pb-2">
+        <CardTitle className="flex items-center gap-2 text-base"><Sparkles className="size-4" /> هزینه هوش مصنوعی (Claude)</CardTitle>
+        <CardDescription>برآورد به قیمت API · با اشتراک Claude پرداخت می‌شود</CardDescription>
+      </CardHeader>
+      <CardContent className="space-y-3">
+        <div>
+          <div className="text-2xl font-bold tabular-nums">{money(l.cost, unit)}</div>
+          <div className="text-xs text-muted-foreground">
+            {RANGE_PHRASE[range]} · {fa(l.calls)} درخواست{l.failed ? ` (${fa(l.failed)} ناموفق)` : ''}
+            {l.per_day != null && ` · میانگین روزانه ${money(l.per_day, unit)}`}
+          </div>
+        </div>
+        {l.by_purpose.length === 0 ? (
+          <div className="text-sm text-muted-foreground">در این بازه درخواستی ثبت نشده</div>
+        ) : (
+          <ul className="space-y-2">
+            {l.by_purpose.map((p) => (
+              <li key={p.purpose} className="space-y-1 text-sm">
+                <div className="flex justify-between gap-2">
+                  <span>{PURPOSE_FA[p.purpose] ?? p.purpose} <span className="text-xs text-muted-foreground">({fa(p.calls)})</span></span>
+                  <span className="tabular-nums">{money(p.cost, unit)}</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-muted">
+                  <div className="h-full rounded-full bg-primary/70" style={{ width: `${(p.cost_usd / max) * 100}%` }} />
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
       </CardContent>
     </Card>
   )

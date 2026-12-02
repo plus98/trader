@@ -61,6 +61,28 @@ def convert(value: float, frm: str, to: str, rate: float | None) -> float | None
     return value / rate if (frm, to) == ("TMN", "USDT") else value * rate
 
 
+def llm_usage(j: Journal, since: int = 0, until: int | None = None) -> dict:
+    """What the Claude calls would cost at API prices (the subscription covers them; this is the
+    money you would spend without it). Totals, per purpose and per UTC day."""
+    until = until or int(time.time()) + 1
+    w, a = "ts >= ? AND ts < ?", (since, until)
+    t = j.rows(f"""SELECT COUNT(*) calls, COALESCE(SUM(ok),0) ok, COALESCE(SUM(input_tokens),0) input_tokens,
+                   COALESCE(SUM(output_tokens),0) output_tokens, COALESCE(SUM(api_equivalent_usd),0) cost_usd,
+                   COALESCE(SUM(duration_ms),0) duration_ms, MIN(ts) first_ts FROM llm_calls WHERE {w}""", a)[0]
+    t["failed"] = t["calls"] - t["ok"]
+    t["by_purpose"] = j.rows(f"""SELECT purpose, COUNT(*) calls, COALESCE(SUM(api_equivalent_usd),0) cost_usd
+                                FROM llm_calls WHERE {w} GROUP BY purpose ORDER BY cost_usd DESC""", a)
+    t["by_day"] = j.rows(f"""SELECT date(ts, 'unixepoch') day, COUNT(*) calls,
+                            COALESCE(SUM(api_equivalent_usd),0) cost_usd FROM llm_calls WHERE {w}
+                            GROUP BY day ORDER BY day""", a)
+    t["models"] = [r["model"] for r in j.rows(f"SELECT DISTINCT model FROM llm_calls WHERE {w}", a)]
+    return t
+
+
+EVENT_KINDS = ("engine", "trade", "core", "universe", "sweep", "experiment", "exchange", "learning",
+               "signals", "macro", "portfolio", "migration")
+
+
 def summary(agents: list[Agent], agent: str = "all", market: str = "all", unit: str = "usdt",
             range_: str = "7d", now: float | None = None) -> dict:
     now = now or time.time()
@@ -85,10 +107,15 @@ def summary(agents: list[Agent], agent: str = "all", market: str = "all", unit: 
         cap = None
         if last:
             cap = convert(last[0]["v"], last[0]["unit"] or "TMN", unit, last[0]["usdt_tmn"])
+        core = j.get("core_status") or {}
+        uni = status.get("universe") or {}
         agent_rows.append({"id": a.id, "name": a.name, "capital": cap, "last_seen": status.get("ts"),
                            "alive": bool(status.get("ts")) and now - status["ts"] < 300,
                            "paused": bool(status.get("killed")), "mode": status.get("mode"),
-                           "exchange": status.get("exchange")})
+                           "exchange": status.get("exchange"), "quote": status.get("quote"),
+                           "markets_tracked": uni.get("tracked"), "markets_eligible": uni.get("eligible"),
+                           "trends": {_base_of(k): v for k, v in (core.get("states") or {}).items()},
+                           "drawdown_pct": status.get("drawdown_pct")})
         last_h = j.rows("SELECT MAX(ts) t FROM holdings")[0]["t"]
         if last_h:                     # held at a meaningful value (dust is left out of the filter)
             rate, u = rates.at(last_h)
@@ -176,6 +203,37 @@ def summary(agents: list[Agent], agent: str = "all", market: str = "all", unit: 
                 if v is not None and (v > (0.5 if unit == "USDT" else 150_000) or market != "ALL"):
                     holdings.append({"agent": a.id, "asset": r["asset"], "qty": r["qty"], "value": v})
 
+    # ---------------------------------------------------------- Claude cost and recent events
+    llm = {"calls": 0, "ok": 0, "failed": 0, "cost_usd": 0.0, "input_tokens": 0, "output_tokens": 0}
+    first_ts = None
+    purposes: dict[str, dict] = {}
+    events = []
+    for a in chosen:
+        u = llm_usage(a.journal, since)
+        for k in llm:
+            llm[k] += u[k]
+        if u["first_ts"]:
+            first_ts = min(first_ts or u["first_ts"], u["first_ts"])
+        for p in u["by_purpose"]:
+            d = purposes.setdefault(p["purpose"], {"purpose": p["purpose"], "calls": 0, "cost_usd": 0.0})
+            d["calls"] += p["calls"]
+            d["cost_usd"] += p["cost_usd"]
+        marks = ",".join("?" * len(EVENT_KINDS))
+        events += [{**e, "agent": a.id} for e in a.journal.rows(
+            f"SELECT ts, level, kind, message FROM events WHERE kind IN ({marks}) ORDER BY id DESC LIMIT 8",
+            EVENT_KINDS)]
+    latest_rate = next((r for a in chosen for r in [a.journal.rows(
+        "SELECT usdt_tmn FROM equity WHERE usdt_tmn IS NOT NULL ORDER BY ts DESC LIMIT 1")] if r), None)
+    rate_now = latest_rate[0]["usdt_tmn"] if latest_rate else None
+    llm["cost"] = convert(llm["cost_usd"], "USDT", unit, rate_now)      # USD ~ USDT
+    llm["by_purpose"] = sorted(({**p, "cost": convert(p["cost_usd"], "USDT", unit, rate_now)}
+                                for p in purposes.values()), key=lambda p: -p["cost_usd"])
+    # average over the time actually covered by records, not the whole window
+    days = max((now - max(since, first_ts)) / 86400, 1.0) if first_ts else None
+    llm["per_day_usd"] = llm["cost_usd"] / days if days else None
+    llm["per_day"] = convert(llm["per_day_usd"], "USDT", unit, rate_now) if days else None
+    events.sort(key=lambda e: e["ts"], reverse=True)
+
     # ---------------------------------------------------------- combine agents
     keys = sorted(set().union(*[set(s) for s in series.values()])) if series else []
     lastv: dict[str, float] = {}
@@ -211,6 +269,6 @@ def summary(agents: list[Agent], agent: str = "all", market: str = "all", unit: 
                     "benchmark_hold_btc": bench},
         "stats": {**{k: (round(v, 6) if isinstance(v, float) else v) for k, v in stats.items()},
                   "trades": stats["buys"] + stats["sells"]},
-        "activity": activity[:60], "holdings": holdings,
+        "activity": activity[:60], "holdings": holdings, "llm": llm, "events": events[:8],
         "core": [{"agent": a.id, **(a.journal.get("core_status") or {})} for a in chosen if a.journal.get("core_status")],
     }

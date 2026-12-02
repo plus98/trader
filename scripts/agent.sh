@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One command for the live agent:   scripts/agent.sh status | start | stop | restart
+# One command for the live agent:   scripts/agent.sh status | start | stop | restart | cost [days]
 cd "$(dirname "$0")/.." || exit 1
 SESSION=tradebot
 
@@ -17,6 +17,9 @@ except Exception as e:
 age = int(time.time() - s.get("ts", 0))
 print("heartbeat:", f"{age}s ago - {'OK, working' if age < 180 else 'NOT updating (check data/logs/live-config.log)'}")
 print("account :", f"{s.get('equity', 0):,.2f} {s.get('quote', '')}", "| new entries PAUSED (kill switch)" if s.get("killed") else "")
+day = int(time.time()) - 86400
+n, usd = c.execute("SELECT COUNT(*), COALESCE(SUM(api_equivalent_usd),0) FROM llm_calls WHERE ts>=?", (day,)).fetchone()
+print("claude  :", f"{n} calls in 24h, ~${usd:.2f} at API prices (paid by your subscription)")
 for ts, lvl, kind, msg in c.execute("SELECT ts, level, kind, message FROM events ORDER BY id DESC LIMIT 5").fetchall()[::-1]:
     print(time.strftime("  %m-%d %H:%M", time.localtime(ts)), f"[{kind}]", msg[:110])
 EOF
@@ -27,5 +30,6 @@ case "$1" in
   start)   if running; then echo "already running"; else tmux new -d -s "$SESSION" scripts/run_live.sh && echo "started"; fi ;;
   stop)    if running; then tmux kill-session -t "$SESSION" && echo "stopped"; else echo "was not running"; fi ;;
   restart) "$0" stop; sleep 2; "$0" start ;;
-  *) echo "usage: scripts/agent.sh status | start | stop | restart"; exit 1 ;;
+  cost)    .venv/bin/tradebot llm-cost --mode live --days "${2:-7}" ;;
+  *) echo "usage: scripts/agent.sh status | start | stop | restart | cost [days]"; exit 1 ;;
 esac

@@ -282,6 +282,42 @@ def cmd_migrate_quote(a):
         print("(nothing changed; run again without --dry-run after backing up", cfg.data_path, ")")
 
 
+PURPOSE_LABEL = {"review": "trade reviews", "macro": "news channels", "signals": "signal channels",
+                 "post_mortem": "lessons", "lesson": "lessons"}
+
+
+def cmd_llm_cost(a):
+    """Estimated money spent on Claude calls (API prices; the subscription covers them)."""
+    from .dashboard.summary import llm_usage
+    cfg = _cfg(a)
+    j = Journal(cfg.data_path / "journal.db")
+    now = time.time()
+    since = int(now - a.days * 86400)
+    u = llm_usage(j, since)
+    rate = j.rows("SELECT usdt_tmn FROM equity WHERE usdt_tmn IS NOT NULL ORDER BY ts DESC LIMIT 1")
+    rate = rate[0]["usdt_tmn"] if rate else None
+    u["days"], u["usdt_tmn"] = a.days, rate
+    u["cost_toman"] = u["cost_usd"] * rate if rate else None
+    if _out(u, a.json):
+        return
+    tmn = lambda usd: f" (~{usd * rate:,.0f} Toman)" if rate else ""
+    covered = (now - max(since, u["first_ts"])) / 86400 if u["first_ts"] else 0
+    print(f"Claude usage, last {a.days:g} day(s) - estimated at API prices; your subscription pays for it")
+    print(f"  calls     : {u['calls']} ({u['failed']} failed)  tokens in/out: {u['input_tokens']:,} / {u['output_tokens']:,}")
+    print(f"  total     : ${u['cost_usd']:.2f}{tmn(u['cost_usd'])}")
+    if u["calls"] and covered > 0:
+        per_day = u["cost_usd"] / max(covered, 1.0)
+        print(f"  per day   : ${per_day:.2f}{tmn(per_day)}   per month ~ ${per_day * 30:.2f}")
+    if u["by_purpose"]:
+        print("  by purpose:")
+        for r in u["by_purpose"]:
+            print(f"    {PURPOSE_LABEL.get(r['purpose'], r['purpose']):<16} {r['calls']:>4} calls  ${r['cost_usd']:.2f}")
+    if len(u["by_day"]) > 1:
+        print("  by day (UTC):")
+        for r in u["by_day"]:
+            print(f"    {r['day']}  {r['calls']:>4} calls  ${r['cost_usd']:.2f}")
+
+
 def cmd_dashboard(a):
     cfg = _cfg(a)
     from .dashboard.server import serve
@@ -428,6 +464,8 @@ def main(argv=None):
     sp.add_argument("--grid", action="store_true", help="SMA 50-200 x band 0-5% robustness grid")
     sp = add("rates", cmd_rates, "free-market USD, gold, coins (nerkh.io; max 6 calls/day)")
     sp.add_argument("--refresh", action="store_true", help="spend one nerkh.io call now (quota permitting)")
+    sp = add("llm-cost", cmd_llm_cost, "estimated money spent on Claude calls over the last N days")
+    sp.add_argument("--days", type=float, default=7, help="how many days back (default 7)")
     add("dashboard", cmd_dashboard, "serve the read-only dashboard for a journal")
     add("status", cmd_status, "positions, P&L, recent decisions, lessons")
     add("balance", cmd_balance, "exchange balances (needs WALLEX_API_KEY)")
