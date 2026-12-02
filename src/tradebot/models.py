@@ -65,6 +65,7 @@ class MarketStats:
     quote_volume_24h: float
     change_24h: float
     min_notional: float = 0.0
+    high_24h: float = 0.0              # 0 = unknown
 
     @property
     def spread_pct(self) -> float | None:

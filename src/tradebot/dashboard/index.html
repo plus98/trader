@@ -148,6 +148,13 @@ details summary { cursor: pointer; color: var(--text-secondary); font-size: 12px
   </section>
 
   <section class="card span-6">
+    <h2>Experiment (paper only): buy sharp crashes</h2>
+    <p class="sub" id="expsub">Real prices, no real orders. Goes live only after passing its gate.</p>
+    <p class="small" id="expscore"></p>
+    <div class="scroll" style="max-height:300px"><table id="experiment"></table></div>
+  </section>
+
+  <section class="card span-6">
     <h2>Open positions</h2>
     <p class="sub">Stops trail upward only; exits are never sent to Claude for approval</p>
     <table id="positions"></table>
@@ -377,13 +384,23 @@ function contextCard(cx) {
   if (it.btc_funding_pct_8h != null) rows.push(["BTC funding rate (8h)", pct(it.btc_funding_pct_8h)]);
   if (it.wallex_vs_binance_pct != null) rows.push(["Wallex BTC vs Binance", pct(it.wallex_vs_binance_pct)]);
   if (it.wallex_vs_nobitex_pct != null) rows.push(["Wallex BTC vs Nobitex", pct(it.wallex_vs_nobitex_pct)]);
-  const nb = (lastState && lastState.venues && lastState.venues.nobitex) || null;
-  if (nb) {
-    rows.push(["Nobitex account", nb.value_usdt ? usd(nb.value_usdt) : "empty (deposit to trade there)"]);
-    for (const [s, v] of Object.entries(nb.spreads_pct || {})) rows.push([`Nobitex ${s} spread`, nf2.format(v) + "%"]);
-  }
   $("ctxsub").textContent = cx && cx.ts ? `Updated ${t(cx.ts)} · shown to Claude in every review` : "Free public feeds, refreshed hourly";
   table("context", ["Feed", { label: "Now", num: true }], rows, "Appears after the first hourly refresh");
+}
+
+function experimentCard(x) {
+  if (!x) { $("expscore").textContent = "Starts with the next hourly scan"; return; }
+  const g = x.gate || {};
+  $("expsub").textContent = `Rule: ${x.rule}. Real prices, no real orders.`;
+  $("expscore").textContent = x.closed ?
+    `${x.closed} closed (${x.open} open) over ${x.days} crash days · avg ${pct(x.avg_pct)} per trade · ` +
+    `${pct(x.day_avg_pct)} per day-average · win ${nf0.format((x.win_rate || 0) * 100)}% · t=${x.t_stat ?? "–"} · ` +
+    (x.passed ? "PASSED the gate" : `gate: ≥${g.min_trades} trades, ≥${g.min_days} days, ≥${g.min_day_avg_pct}%/day, t≥${g.min_t}`)
+    : `${x.open} open, none closed yet · gate: ≥${g.min_trades} trades over ≥${g.min_days} days`;
+  table("experiment", ["Market", "Paper buy", { label: "Price", num: true }, { label: "Spread", num: true }, { label: "Result", num: true }],
+    (x.recent || []).map(r => [r.symbol, t(r.entry_ts), money(r.entry_price), nf2.format(r.entry_spread_pct || 0) + "%",
+      r.ret_pct == null ? el("span", { class: "muted" }, "open") : tone(r.ret_pct, pct(r.ret_pct))]),
+    "No crash yet. A market must fall 8% within 4 hours.");
 }
 
 const RATE_LABELS = { USD: "US dollar (free market)", EUR: "Euro", AED: "UAE dirham", GOLD18K: "Gold 18k, per gram",
@@ -440,6 +457,7 @@ function render(s) {
   ratesCard(s.rates);
   coreCard(st);
   contextCard(s.context);
+  experimentCard(s.experiment);
   macroCard(s.macro);
   symbols(st, s.universe);
   table("positions", ["Symbol", { label: "Qty", num: true }, { label: "Entry", num: true }, { label: "Stop", num: true },

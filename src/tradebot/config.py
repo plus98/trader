@@ -147,6 +147,27 @@ class LearningCfg:
 
 
 @dataclass
+class CrashReboundCfg:
+    """Paper-only experiment, see experiments.py."""
+    enabled: bool = True
+    drop_pct: float = 8.0
+    lookback_h: int = 4
+    hold_h: int = 24
+    min_volume_usd: float = 5_000
+    max_spread_pct: float = 1.0
+    # gate for "ready to trade": pre-registered before any shadow result was seen
+    gate_min_trades: int = 30
+    gate_min_days: int = 10
+    gate_min_day_avg_pct: float = 1.0
+    gate_min_t: float = 2.0
+
+
+@dataclass
+class ExperimentsCfg:
+    crash_rebound: CrashReboundCfg = field(default_factory=CrashReboundCfg)
+
+
+@dataclass
 class RatesCfg:
     nerkh_enabled: bool = True           # uses NERKH_API_TOKEN from .env when present
     nerkh_max_calls_per_day: int = 6     # hard limit, shared by every process (data/shared.db)
@@ -178,6 +199,7 @@ class Config:
     sweep: SweepCfg = field(default_factory=SweepCfg)
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
+    experiments: ExperimentsCfg = field(default_factory=ExperimentsCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
     rates: RatesCfg = field(default_factory=RatesCfg)
     paper_starting_quote: float = 100_000_000

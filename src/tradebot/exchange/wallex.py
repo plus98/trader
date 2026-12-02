@@ -158,7 +158,8 @@ class WallexExchange(Exchange):
                 except (TypeError, ValueError):
                     return 0.0
             out[sym] = MarketStats(sym, f("bidPrice"), f("askPrice"), f("lastPrice"), f("bidVolume"),
-                                   f("askVolume"), f("24h_quoteVolume"), f("24h_ch"), f("minNotional", v))
+                                   f("askVolume"), f("24h_quoteVolume"), f("24h_ch"), f("minNotional", v),
+                                   f("24h_highPrice"))
         return out
 
     def orderbook(self, symbol: str) -> OrderBook:

@@ -115,6 +115,14 @@ learning:
   max_lessons: 25
   auto_adopt: false
   cf_horizon_bars: 20
+experiments:            # paper only: real prices, never real orders
+  crash_rebound:        # buy after a sharp fall, sell a day later; must pass its gate first
+    enabled: true
+    drop_pct: 8.0
+    lookback_h: 4
+    hold_h: 24
+    min_volume_usd: 5000
+    max_spread_pct: 1.0
 dashboard:
   enabled: true
   host: 127.0.0.1
