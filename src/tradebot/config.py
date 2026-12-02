@@ -105,7 +105,7 @@ class UniverseCfg:
     max_symbols: int = 25                # most liquid eligible markets considered for entries
     max_entries_per_bar: int = 3         # best-ranked BUY signals that go to review per candle
     rescan_minutes: float = 60
-    exclude: list = field(default_factory=lambda: ["USDT", "USDC", "DAI", "TUSD", "BUSD", "FDUSD"])
+    exclude: list = field(default_factory=lambda: ["USDT", "USDC", "DAI", "TUSD", "BUSD", "FDUSD", "USDS", "USDE"])
 
 
 @dataclass
