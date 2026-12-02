@@ -80,3 +80,45 @@ def test_gate(tmp_path):
             (T0 + d * 86400, T0 + d * 86400))
     s = x.scoreboard()
     assert s["closed"] == 30 and s["passed"] and s["t_stat"] > 2
+
+
+# ---------------------------------------------------------------- gap_rebound
+from tradebot.config import GapReboundCfg  # noqa: E402
+from tradebot.experiments import GapRebound  # noqa: E402
+
+
+def gap_agent(tmp_path, ref):
+    j = Journal(tmp_path / "g.db")
+    return j, GapRebound(j, FakeData({}), GapReboundCfg(lookback_h=10), ref_prices=lambda: dict(ref))
+
+
+def test_gap_rebound_buys_when_unusually_cheap_and_sells_when_gap_closes(tmp_path):
+    ref = {"EEE": 100.0}
+    j, x = gap_agent(tmp_path, ref)
+    usd = {"USDTTMN": st("USDTTMN", 100_000, 100_000)}
+    # Wallex normally trades 0.5% above Binance (USDT pair) and 1% above via Toman
+    for h in range(6):
+        x.step({**usd, "EEEUSDT": st("EEEUSDT", 100.45, 100.55), "EEETMN": st("EEETMN", 10_100_000, 10_100_000)},
+               now=T0 + h * H + 120)
+    assert not j.rows("SELECT * FROM shadow_trades")
+    # Wallex USDT pair drops to 2% BELOW Binance: 2.5% under its usual gap -> paper buy at the ask
+    x.step({**usd, "EEEUSDT": st("EEEUSDT", 97.95, 98.05), "EEETMN": st("EEETMN", 10_100_000, 10_100_000)},
+           now=T0 + 6 * H + 120)
+    rows = j.rows("SELECT * FROM shadow_trades")
+    assert [r["symbol"] for r in rows] == ["EEEUSDT"] and rows[0]["entry_price"] == 98.05
+    # next hour the gap is back to normal -> paper sell at the bid
+    x.step({**usd, "EEEUSDT": st("EEEUSDT", 100.4, 100.5), "EEETMN": st("EEETMN", 10_100_000, 10_100_000)},
+           now=T0 + 7 * H + 120)
+    r = j.rows("SELECT * FROM shadow_trades")[0]
+    assert r["exit_price"] == 100.4
+    assert abs(r["ret_pct"] - (100.4 * 0.9987 / (98.05 * 1.0013) - 1) * 100) < 1e-9
+
+
+def test_gap_rebound_needs_history_and_skips_without_reference(tmp_path):
+    j, x = gap_agent(tmp_path, {})
+    x.step({"FFFUSDT": st("FFFUSDT", 50, 50.1)}, now=T0 + 120)          # Binance unreachable
+    assert j.get("exp_gap_hist") is None
+    (tmp_path / "b").mkdir()
+    j, x = gap_agent(tmp_path / "b", {"FFF": 100.0})
+    x.step({"FFFUSDT": st("FFFUSDT", 50, 50.1)}, now=T0 + 120)          # cheap, but no history yet
+    assert not j.rows("SELECT * FROM shadow_trades")

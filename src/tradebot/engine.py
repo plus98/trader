@@ -30,7 +30,7 @@ from .config import Config
 from .exchange import Exchange, ExchangeError, PaperExchange, create_exchange
 from .exchange.base import TIMEFRAMES, closed_only
 from .journal import Journal
-from .experiments import CrashRebound
+from .experiments import CrashRebound, GapRebound
 from .marketdata import ContextFeeds, NerkhClient, shared_store
 from .llm import LLMError, make_llm, review_trade
 from .allocator import rebalance_orders, replay_state, sma, target_weights, trend_state
@@ -111,7 +111,8 @@ class Engine:
         self.nerkh = (NerkhClient(self.shared, max_calls_per_day=cfg.rates.nerkh_max_calls_per_day)
                       if cfg.rates.nerkh_enabled else None)
         self.context = ContextFeeds(self.shared, self.data_ex)
-        self.crash = CrashRebound(self.journal, self.data_ex, cfg.experiments.crash_rebound)
+        self.experiments = [CrashRebound(self.journal, self.data_ex, cfg.experiments.crash_rebound),
+                            GapRebound(self.journal, self.data_ex, cfg.experiments.gap_rebound)]
         self.kill_file = cfg.data_path / "KILL"
         self._timers: dict[str, float] = {}
         self._opt_thread: threading.Thread | None = None
@@ -1020,12 +1021,14 @@ class Engine:
             self._update_regime()
         if self._due("context_feeds", 3600):
             self.context.refresh()
-        try:                                   # paper-only experiment: never places orders
-            self.crash.step(getattr(self, "_stats", {}))
-            if self._due("experiment_score", 3600):
-                self.journal.set("experiment_crash_rebound", self.crash.scoreboard())
-        except Exception as e:
-            log.info("crash_rebound experiment failed: %s", e)
+        score = self._due("experiment_score", 3600)
+        for x in self.experiments:             # paper-only experiments: never place orders
+            try:
+                x.step(getattr(self, "_stats", {}))
+                if score:
+                    self.journal.set(f"experiment_{x.name}", x.scoreboard())
+            except Exception as e:
+                log.info("%s experiment failed: %s", x.name, e)
         if self.nerkh and self.nerkh.enabled and self._due("nerkh_check", 300) and self.nerkh.due():
             self.nerkh.refresh()
         if L.enabled and L.post_mortem and self._due("post_mortem", 300):

@@ -163,8 +163,26 @@ class CrashReboundCfg:
 
 
 @dataclass
+class GapReboundCfg:
+    """Paper-only experiment, see experiments.py."""
+    enabled: bool = True
+    gap_pct: float = 2.0                 # this much below the usual Wallex-vs-Binance gap
+    lookback_h: int = 72                 # "usual" = median of the last N hourly gaps
+    exit_dev_pct: float = 0.25           # gap counts as normal again within this distance
+    max_hold_h: int = 24
+    min_volume_usd: float = 5_000
+    max_spread_pct: float = 1.0
+    # gate, fixed before any paper result was seen (edge per trade is smaller than crash_rebound's)
+    gate_min_trades: int = 40
+    gate_min_days: int = 15
+    gate_min_day_avg_pct: float = 0.3
+    gate_min_t: float = 2.0
+
+
+@dataclass
 class ExperimentsCfg:
     crash_rebound: CrashReboundCfg = field(default_factory=CrashReboundCfg)
+    gap_rebound: GapReboundCfg = field(default_factory=GapReboundCfg)
 
 
 @dataclass

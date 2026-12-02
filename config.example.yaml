@@ -123,6 +123,11 @@ experiments:            # paper only: real prices, never real orders
     hold_h: 24
     min_volume_usd: 5000
     max_spread_pct: 1.0
+  gap_rebound:          # buy when Wallex is unusually cheap vs Binance, sell when the gap closes
+    enabled: true
+    gap_pct: 2.0
+    lookback_h: 72
+    max_hold_h: 24
 dashboard:
   enabled: true
   host: 127.0.0.1

@@ -138,7 +138,7 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
         "universe": j.get("universe"),
         "rates": rates_view(shared, max_calls),
         "context": shared.get("context_feeds") if shared else None,
-        "experiment": j.get("experiment_crash_rebound"),
+        "experiments": [x for x in (j.get("experiment_crash_rebound"), j.get("experiment_gap_rebound")) if x],
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),
         "equity": [[r["ts"], r["equity"]] for r in eq],
