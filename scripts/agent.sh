@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+# One command for the live agent:   scripts/agent.sh status | start | stop | restart
+cd "$(dirname "$0")/.." || exit 1
+SESSION=tradebot
+
+running() { tmux has-session -t "$SESSION" 2>/dev/null; }
+
+status() {
+  if running; then echo "process : running (tmux session '$SESSION')"; else echo "process : STOPPED"; fi
+  .venv/bin/python - <<'EOF'
+import json, sqlite3, time
+try:
+    c = sqlite3.connect("file:data/live/journal.db?mode=ro", uri=True)
+    s = json.loads(c.execute("SELECT value FROM kv WHERE key='status'").fetchone()[0])
+except Exception as e:
+    print("journal : unreadable", e); raise SystemExit
+age = int(time.time() - s.get("ts", 0))
+print("heartbeat:", f"{age}s ago - {'OK, working' if age < 180 else 'NOT updating (check data/logs/live-config.log)'}")
+print("account :", f"{s.get('equity', 0):,.2f} {s.get('quote', '')}", "| new entries PAUSED (kill switch)" if s.get("killed") else "")
+for ts, lvl, kind, msg in c.execute("SELECT ts, level, kind, message FROM events ORDER BY id DESC LIMIT 5").fetchall()[::-1]:
+    print(time.strftime("  %m-%d %H:%M", time.localtime(ts)), f"[{kind}]", msg[:110])
+EOF
+}
+
+case "$1" in
+  status|"") status ;;
+  start)   if running; then echo "already running"; else tmux new -d -s "$SESSION" scripts/run_live.sh && echo "started"; fi ;;
+  stop)    if running; then tmux kill-session -t "$SESSION" && echo "stopped"; else echo "was not running"; fi ;;
+  restart) "$0" stop; sleep 2; "$0" start ;;
+  *) echo "usage: scripts/agent.sh status | start | stop | restart"; exit 1 ;;
+esac
