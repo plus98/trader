@@ -30,6 +30,8 @@ from .config import Config
 from .exchange import Exchange, ExchangeError, PaperExchange, create_exchange
 from .exchange.base import TIMEFRAMES, closed_only
 from .journal import Journal
+from .blocks import EventBlocks
+from .derivlog import DerivLog
 from .experiments import CrashRebound, GapRebound
 from .marketdata import ContextFeeds, NerkhClient, shared_store
 from .llm import LLMError, make_llm, review_trade
@@ -113,6 +115,9 @@ class Engine:
         self.context = ContextFeeds(self.shared, self.data_ex)
         self.experiments = [CrashRebound(self.journal, self.data_ex, cfg.experiments.crash_rebound),
                             GapRebound(self.journal, self.data_ex, cfg.experiments.gap_rebound)]
+        self.derivlog = (DerivLog(cfg.derivlog.path, cfg.derivlog.max_symbols)
+                         if cfg.derivlog.enabled and self.live else None)
+        self.blocks = EventBlocks(cfg.events.path) if cfg.events.enabled else None
         self.kill_file = cfg.data_path / "KILL"
         self._timers: dict[str, float] = {}
         self._opt_thread: threading.Thread | None = None
@@ -417,6 +422,8 @@ class Engine:
                 st["last_signal"] = {"action": sig.action.value, "reason": sig.reason}
                 if sig.action == Action.SELL:
                     exit_reason = f"signal: {sig.reason}"
+                else:
+                    exit_reason = self._event_exit(symbol, m.base)
             if new_bar:
                 self.journal.set(f"last_bar:{symbol}", last.ts)
             if exit_reason:
@@ -472,6 +479,34 @@ class Engine:
                                   context={"proposed_trade": {"entry_price": entry, "stop": stop,
                                                               "take_profit": tp}, "rank": c["rank"]})
 
+    def _event_block(self, symbol: str, base: str, n_bars: int) -> str | None:
+        """Block-only event filter. In log-only mode it records what it would have blocked."""
+        E = self.cfg.events
+        if not self.blocks:
+            return None
+        why = None
+        b = self.blocks.check(base)
+        if b:
+            why = f"event block: {b['kind']} ({b['detail']})"
+        elif E.min_history_bars and n_bars < E.min_history_bars:
+            why = f"event block: only {n_bars} daily bars of history (newly listed)"
+        if why and not E.enforce:
+            self.journal.event("events", f"{symbol}: entry would be blocked - {why} [log-only]")
+            return None
+        return why
+
+    def _event_exit(self, symbol: str, base: str) -> str | None:
+        """Leave a satellite position when its coin gets a delisting / monitoring / hack block."""
+        if not self.blocks:
+            return None
+        b = self.blocks.check(base)
+        if not b or not b["exit"]:
+            return None
+        if not self.cfg.events.enforce:
+            self.journal.event("events", f"{symbol}: position would be closed - {b['kind']} ({b['detail']}) [log-only]")
+            return None
+        return f"event: {b['kind']}"
+
     def _try_entry(self, c, ctx) -> None:
         symbol, strat, sig, origin = c["symbol"], c["strat"], c["sig"], c["origin"]
         candles, snap, atr_now, m, last, stale = c["candles"], c["snap"], c["atr"], c["m"], c["last"], c["stale"]
@@ -499,6 +534,8 @@ class Engine:
                 realized_today=self.journal.realized_since(utc_day_start(now)),
                 trades_today=self.journal.entries_since(utc_day_start(now)),
                 consecutive_losses=cons_losses)
+        if not block:
+            block = self._event_block(symbol, m.base, len(candles))
         if block:
             self.journal.decision(symbol, strat.name, "BUY", sig.reason, "blocked", block)
             return
@@ -1029,6 +1066,14 @@ class Engine:
                     self.journal.set(f"experiment_{x.name}", x.scoreboard())
             except Exception as e:
                 log.info("%s experiment failed: %s", x.name, e)
+        if self.derivlog:                      # recorder only; runs in its own thread
+            self.derivlog.step({s[:-4] for s in getattr(self, "_stats", {}) if s.endswith("USDT")})
+        if self.blocks and self._due("event_blocks", self.cfg.events.refresh_hours * 3600):
+            try:
+                n = self.blocks.refresh()
+                log.info("event blocks refreshed: %s", n)
+            except Exception as e:
+                log.info("event blocks refresh failed: %s", e)
         if self.nerkh and self.nerkh.enabled and self._due("nerkh_check", 300) and self.nerkh.due():
             self.nerkh.refresh()
         if L.enabled and L.post_mortem and self._due("post_mortem", 300):
@@ -1071,7 +1116,19 @@ class Engine:
         regime = {"btc_usdt_trend": trend, "btc_close": cl[-1], "btc_ema50": round(e50 or 0, 2),
                   "btc_ema200": round(e200, 2) if e200 else None, "ts": int(now)}
         regime.update(self._usdt_premium())
+        regime.update(self._alt_breadth())
         self.journal.set("regime", regime)
+
+    def _alt_breadth(self) -> dict:
+        """Share of the coins we follow that trade above their 50-day average. Measurement only:
+        it is saved with every entry decision so its value as a filter can be judged later."""
+        above = n = 0
+        for key, (_, bars) in list(self._candle_cache.items()):
+            if "|" in key or key in self.core_syms or len(bars) < 50 or self.cfg.timeframe != "1d":
+                continue
+            n += 1
+            above += bars[-1].close > sum(b.close for b in bars[-50:]) / 50
+        return {"alt_breadth_50d_pct": round(above / n * 100, 1), "alt_breadth_coins": n} if n >= 5 else {}
 
     def _usdt_premium(self) -> dict:
         """Toman price of USDT on this venue vs Nobitex (largest Iranian exchange). A rich local

@@ -213,6 +213,7 @@ def make_llm(backend: str, model: str, effort: str, journal=None, max_calls_per_
 
 
 # --------------------------------------------------------------------- review
+REVIEW_PROMPT_VERSION = "2026-12-04"      # bump whenever REVIEW_SYSTEM or the review context changes
 REVIEW_SYSTEM = """You are the risk-focused trade reviewer for an automated spot-trading bot.
 The bot is long-only. A deterministic strategy has proposed an ENTRY and a risk manager has
 already sized it with a stop-loss. Your only power is to APPROVE or REJECT this entry; you cannot
@@ -260,6 +261,9 @@ def review_trade(llm: MeteredLLM, context: dict) -> dict:
             "Return your decision. Keep reasoning under 120 words.")
     out = llm.json_call(REVIEW_SYSTEM, user, REVIEW_SCHEMA, purpose="review")
     out["confidence"] = max(0.0, min(1.0, float(out.get("confidence", 0))))
+    # which reviewer produced this verdict: needed to judge vetoes per prompt/model version
+    out["meta"] = {"model": getattr(getattr(llm, "backend", None), "model", ""),
+                   "prompt_version": REVIEW_PROMPT_VERSION}
     return out
 
 

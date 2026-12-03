@@ -74,7 +74,8 @@ class Journal:
         """Add columns introduced after a journal was first created."""
         added = {"channel_signals": [("parsed", "INTEGER DEFAULT 1"), ("text_hash", "TEXT")],
                  "equity": [("account", "REAL"), ("usdt_tmn", "REAL"), ("unit", "TEXT"), ("btc_usdt", "REAL")],
-                 "decisions": [("cf_done", "INTEGER DEFAULT 0"), ("cf_r", "REAL"), ("cf_exit", "TEXT")]}
+                 "decisions": [("cf_done", "INTEGER DEFAULT 0"), ("cf_r", "REAL"), ("cf_exit", "TEXT"),
+                               ("cf_checked", "INTEGER")]}
         for table, cols in added.items():
             have = {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}
             for name, decl in cols:

@@ -9,7 +9,7 @@ from tradebot.config import RiskCfg
 from tradebot.exchange.base import aggregate, closed_only
 from tradebot.exchange.paper import PaperExchange
 from tradebot.exchange.wallex import WallexExchange, fmt_decimal
-from tradebot.learning import simulate_r
+from tradebot.learning import simulate_trade
 from tradebot.models import Action, Candle, Position, Side, Signal
 from tradebot.risk import RiskManager
 from tradebot.signals.service import score_call
@@ -238,8 +238,14 @@ def test_score_call_and_simulate_r():
     assert score_call(s, bars)[0] == "win"
     s["levels_ok"] = 0  # levels in another currency: fall back to the price move
     assert score_call(s, bars) == ("win", 10.0)
-    assert simulate_r(bars, entry=100, stop=98, tp=106) == (3.0, "take_profit")
-    assert simulate_r(bars, entry=100, stop=99.5, tp=106) == (-1.0, "stop")
+    sig = [Candle(-1, 100, 100, 100, 100, 1)]                       # signal bar, then the two bars above
+    assert simulate_trade(sig + bars, 0, entry=100, stop=98, tp=106) == (3.0, "take_profit")
+    assert simulate_trade(sig + bars, 0, entry=100, stop=99.5, tp=106) == (-1.0, "stop")
+    assert simulate_trade(sig + bars, 0, entry=100, stop=90) is None             # still open
+    # fees on both sides lower R; a gap below the stop fills at the open
+    gap = sig + [Candle(0, 95, 96, 94, 95, 1)]
+    r, how = simulate_trade(gap, 0, entry=100, stop=98, fee=0.001)
+    assert how == "stop" and abs(r - (95 * 0.999 - 100 * 1.001) / 2) < 1e-3
 
 
 def test_wallex_error_includes_specific_reason():

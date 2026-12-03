@@ -494,7 +494,8 @@ function render(s) {
     el("dt", {}, "Would have won"), el("dd", {}, String(c.vetoed_that_would_have_won)),
     el("dt", {}, "Approved avg R"), el("dd", {}, tone(c.approved_avg_R, signed(c.approved_avg_R, nf2.format))),
     el("dt", {}, "Unselected signals, avg R if taken"), el("dd", {}, c.not_selected_scored ? tone(c.not_selected_avg_R_if_taken, signed(c.not_selected_avg_R_if_taken, nf2.format)) : "–"),
-    el("dt", {}, "Verdict"), el("dd", {}, c.interpretation)));
+    el("dt", {}, "Verdict"), el("dd", {}, c.interpretation),
+    el("dt", {}, "Reviewer test"), el("dd", {}, c.gate ? `${c.gate.status} (${c.gate.vetoed_scored}/${c.gate.needs} vetoed, ${c.gate.approved_closed}/${c.gate.needs} approved)` : "–")));
   table("optimizations", ["When", "Symbol", "Result"], s.optimizations.map(o => [t(o.ts), o.symbol,
     el("span", { class: "small" }, o.adopted ? el("span", { class: "tag executed" }, "adopted") : "", " ", o.detail)]), "No optimisation runs yet");
   const ls = s.lessons.map(l => el("div", { class: "lesson" }, el("div", {}, l.text),

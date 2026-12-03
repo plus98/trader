@@ -171,3 +171,50 @@ def test_max_open_positions_blocks_new_entries(tmp_path, venue, monkeypatch):
     force_signal(e, Action.BUY)
     e.tick()
     assert "positions already open" in e.journal.rows("SELECT detail FROM decisions")[0]["detail"]
+
+
+# ------------------------------------------------------------- event blocks
+def _events_engine(tmp_path, venue, enforce):
+    from tradebot.config import EventsCfg
+    e = make_engine(tmp_path, venue, FakeLLM("approve", 0.9),
+                    events=EventsCfg(enabled=True, enforce=enforce, path=str(tmp_path / "events.db")))
+    e.blocks.refresh = lambda *a, **k: {}            # no network in tests
+    return e
+
+
+def test_event_block_log_only_does_not_change_trading(tmp_path, venue, monkeypatch):
+    _fix_clock(monkeypatch, venue)
+    e = _events_engine(tmp_path, venue, enforce=False)
+    e.blocks.add("BTC", "monitoring", 3, "Binance monitoring tag")
+    force_signal(e, Action.BUY)
+    e.tick()
+    assert "BTCTMN" in e.journal.positions()
+    assert any("would be blocked" in x["message"] for x in e.journal.rows("SELECT * FROM events WHERE kind='events'"))
+
+
+def test_event_block_enforced_blocks_entry_and_closes_position(tmp_path, venue, monkeypatch):
+    now = _fix_clock(monkeypatch, venue)
+    e = _events_engine(tmp_path, venue, enforce=True)
+    e.blocks.add("BTC", "unlock", 30, "team unlock")
+    force_signal(e, Action.BUY)
+    e.tick()
+    d = e.journal.rows("SELECT * FROM decisions")
+    assert not e.journal.positions() and d[0]["outcome"] == "blocked" and "unlock" in d[0]["detail"]
+    # an unlock block never closes a position; a delisting block does (on the next closed bar)
+    e.blocks.remove("BTC")
+    venue.c.append(type(venue.c[-1])(venue.c[-1].ts + 3600, *[venue.c[-1].close] * 4, 1.0))
+    monkeypatch.setattr("tradebot.engine.time.time", lambda: now + 3600)
+    e.tick()
+    assert "BTCTMN" in e.journal.positions()
+    force_signal(e, Action.HOLD)
+    e.blocks.add("BTC", "unlock", 30, "team unlock")
+    venue.c.append(type(venue.c[-1])(venue.c[-1].ts + 3600, *[venue.c[-1].close] * 4, 1.0))
+    monkeypatch.setattr("tradebot.engine.time.time", lambda: now + 7200)
+    e.tick()
+    assert "BTCTMN" in e.journal.positions()
+    e.blocks.add("BTC", "delisting", 30, "Binance Will Delist BTC")
+    venue.c.append(type(venue.c[-1])(venue.c[-1].ts + 3600, *[venue.c[-1].close] * 4, 1.0))
+    monkeypatch.setattr("tradebot.engine.time.time", lambda: now + 10800)
+    e.tick()
+    assert not e.journal.positions()
+    assert e.journal.rows("SELECT exit_reason FROM closed_trades")[0]["exit_reason"] == "event: delisting"

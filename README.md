@@ -102,6 +102,23 @@ tmux kill-session -t tradebot                 # stop everything
 ```
 Logs: `data/logs/live.log`. Dashboard: http://127.0.0.1:8765 (use an SSH tunnel from elsewhere).
 
+Shortcuts: `scripts/agent.sh [nobitex] status | start | stop | restart | cost [days]`.
+
+## Event blocks and the data recorder
+
+```bash
+.venv/bin/tradebot blocks                     # coins the agent must not buy now, and why
+.venv/bin/tradebot blocks add STRK --kind unlock --days 30 --note "team unlock 12-20"
+.venv/bin/tradebot blocks remove STRK
+.venv/bin/tradebot derivlog                   # what the futures-data recorder has saved
+```
+`events.enabled` pulls Binance's monitoring tags, delisting notices and new-listing tags every
+few hours and logs what it would block; `events.enforce` makes it real: no entries in blocked
+coins, and satellite positions are closed on a delisting, monitoring or hack block. Blocks can
+only stop or close trades, never open one. `derivlog.enabled` saves funding, open interest,
+long/short and taker ratios (Binance keeps only 30 days) for later research; nothing trades on it.
+Every idea tried so far, including the failures, is listed in `docs/RESEARCH_LOG.md`.
+
 ## Dashboard (Persian)
 
 `http://127.0.0.1:8765/` is a simple right-to-left Persian page built with
@@ -158,8 +175,11 @@ config's. History is kept; charts stay continuous (each equity row records its u
 2. **Post-mortem lessons**: after every closed trade Claude answers *execution or strategy?
    good or bad process? asset or market?* and writes one testable lesson. Only the newest
    `max_lessons` stay active; they are shown to the reviewer on every entry.
-3. **Veto calibration**: every vetoed trade is simulated with its planned stop/target. The
-   reviewer sees whether its vetoes have been saving or costing money.
+3. **Veto calibration**: every vetoed signal is paper-traded with the same exits and fees as a
+   real position (stop, trailing stop, strategy exit). The reviewer sees whether its vetoes
+   have been saving or costing money, and is itself on trial: after 30 vetoed and 30 approved
+   trades the vetoed ones must have done worse, or the dashboard reports the review as FAILED
+   (a reason to make it log-only; never changed automatically).
 4. **Channel reliability**: every channel call is scored (target before stop, or the 48h
    move). Opinions reach Claude with their track record; `can_originate` lets proven channels
    propose trades (still subject to risk + review).

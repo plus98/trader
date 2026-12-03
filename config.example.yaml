@@ -114,7 +114,7 @@ learning:
   post_mortem: true
   max_lessons: 25
   auto_adopt: false
-  cf_horizon_bars: 20
+  cf_horizon_bars: 120
 experiments:            # paper only: real prices, never real orders
   crash_rebound:        # buy after a sharp fall, sell a day later; must pass its gate first
     enabled: true
@@ -152,3 +152,20 @@ sweep:
   max_usdt_per_day: 1000
   every_minutes: 60
   max_premium_pct: 3.0
+
+# Records public Binance futures statistics (funding, open interest, long/short and taker ratios)
+# and daily sentiment series. Binance keeps these for only 30 days. No trading use.
+derivlog:
+  enabled: false
+  path: data/derivlog.db
+  max_symbols: 40
+
+# Event blocks: Binance monitoring tags, delisting notices and new listings, plus blocks you add by
+# hand (`tradebot blocks add STRK --kind unlock --days 30`). enabled = collect and log what it
+# would block; enforce = really block entries and close satellite positions on
+# delisting / monitoring / hack blocks.
+events:
+  enabled: false
+  enforce: false
+  path: data/events.db
+  min_history_bars: 0

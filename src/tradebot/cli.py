@@ -389,6 +389,38 @@ def cmd_lessons(a):
             print(f"- {l['text']}")
 
 
+def cmd_blocks(a):
+    """Event blocks: coins the agent must not buy now (see blocks.py)."""
+    from .blocks import BLOCK_KINDS, EventBlocks
+    cfg = _cfg(a)
+    b = EventBlocks(cfg.events.path)
+    if a.action == "add":
+        if not a.asset or a.kind not in BLOCK_KINDS:
+            raise SystemExit(f"usage: tradebot blocks add ASSET --kind {'|'.join(BLOCK_KINDS)} --days N [--note TEXT]")
+        b.add(a.asset, a.kind, a.days, a.note)
+    elif a.action == "remove":
+        print("removed", b.remove(a.asset, a.kind if a.kind != "manual" or not a.asset else None))
+    elif a.action == "refresh":
+        print("refreshed:", b.refresh())
+    rows = b.active()
+    if not _out(rows, a.json):
+        mode = "ENFORCED" if cfg.events.enforce else "log-only" if cfg.events.enabled else "off"
+        print(f"event blocks ({mode}): {len(rows)} active")
+        for r in rows:
+            print(f"  {r['asset']:10} {r['kind']:12} until {time.strftime('%Y-%m-%d', time.gmtime(r['until']))}  "
+                  f"{'exit+block' if r['kind'] in ('delisting', 'hack', 'monitoring') else 'block     '}  {r['detail']}")
+
+
+def cmd_derivlog(a):
+    from .derivlog import DerivLog
+    cfg = _cfg(a)
+    s = DerivLog(cfg.derivlog.path, cfg.derivlog.max_symbols).summary()
+    if not _out(s, a.json):
+        f = lambda ts: time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts)) if ts else "-"   # noqa: E731
+        print(f"futures data: {s['rows']:,} rows, {s['symbols']} symbols, {f(s['first_ts'])} .. {f(s['last_ts'])} UTC")
+        print("daily series:", ", ".join(f"{k} {v} days" for k, v in sorted(s["daily_points"].items())) or "none yet")
+
+
 def cmd_signals_login(a):
     """Two steps, no prompts:  --phone +98912...  (Telegram sends a code)  then  --code 12345."""
     cfg = _cfg(a)
@@ -475,6 +507,13 @@ def main(argv=None):
     sp.add_argument("--symbol")
     sp.add_argument("--live", action="store_true")
     add("lessons", cmd_lessons, "lessons the agent has learned")
+    sp = add("blocks", cmd_blocks, "event blocks: coins not to buy now (list | add | remove | refresh)")
+    sp.add_argument("action", nargs="?", default="list", choices=["list", "add", "remove", "refresh"])
+    sp.add_argument("asset", nargs="?", default="")
+    sp.add_argument("--kind", default="manual")
+    sp.add_argument("--days", type=float, default=30)
+    sp.add_argument("--note", default="")
+    add("derivlog", cmd_derivlog, "what the futures/sentiment data recorder has saved so far")
     sp = add("signals-login", cmd_signals_login, "one-time Telegram login for channel reading")
     sp.add_argument("--phone", help="international format, e.g. +98912...")
     sp.add_argument("--code", help="the login code Telegram sent you")

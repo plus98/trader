@@ -142,7 +142,7 @@ class LearningCfg:
     min_wf_efficiency: float = 0.3       # test score / train score; lower = likely overfit
     post_mortem: bool = True             # Claude writes a lesson after each closed trade
     auto_adopt: bool = True              # optimizer may switch live params (False = leaderboard only)
-    cf_horizon_bars: int = 72            # bars after which a vetoed/unselected signal is scored
+    cf_horizon_bars: int = 120           # longest a paper-traded vetoed/unselected signal stays open
     max_lessons: int = 25
 
 
@@ -186,6 +186,25 @@ class ExperimentsCfg:
 
 
 @dataclass
+class DerivLogCfg:
+    """Record public Binance futures statistics and sentiment data (see derivlog.py). No trading use."""
+    enabled: bool = False
+    path: str = "data/derivlog.db"
+    max_symbols: int = 40
+
+
+@dataclass
+class EventsCfg:
+    """Event blocks (see blocks.py). enabled = collect and log; enforce = actually block entries and
+    close satellite positions on delisting / monitoring-tag / hack blocks."""
+    enabled: bool = False
+    enforce: bool = False
+    path: str = "data/events.db"         # one file for every agent: these events are global
+    refresh_hours: float = 6.0
+    min_history_bars: int = 0            # skip coins with fewer daily bars than this (0 = off)
+
+
+@dataclass
 class RatesCfg:
     nerkh_enabled: bool = True           # uses NERKH_API_TOKEN from .env when present
     nerkh_max_calls_per_day: int = 6     # hard limit, shared by every process (data/shared.db)
@@ -218,6 +237,8 @@ class Config:
     signals: SignalsCfg = field(default_factory=SignalsCfg)
     learning: LearningCfg = field(default_factory=LearningCfg)
     experiments: ExperimentsCfg = field(default_factory=ExperimentsCfg)
+    derivlog: DerivLogCfg = field(default_factory=DerivLogCfg)
+    events: EventsCfg = field(default_factory=EventsCfg)
     dashboard: DashboardCfg = field(default_factory=DashboardCfg)
     rates: RatesCfg = field(default_factory=RatesCfg)
     paper_starting_quote: float = 100_000_000

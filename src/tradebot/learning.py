@@ -28,6 +28,8 @@ from .config import Config
 from .exchange.base import TIMEFRAMES, Exchange, closed_only
 from .journal import Journal
 from .llm import LLMError, MeteredLLM, post_mortem
+from . import indicators as ind
+from .models import Action
 from .strategies import REGISTRY, build
 
 log = logging.getLogger(__name__)
@@ -173,14 +175,20 @@ def write_post_mortems(journal: Journal, llm: MeteredLLM | None, max_lessons: in
 
 
 # ------------------------------------------------------ veto calibration
-def score_counterfactuals(ex: Exchange, journal: Journal, cfg: Config, horizon_bars: int = 72,
+VETO_GATE_MIN = 30      # pre-registered: judge the reviewer only after this many trades on each side
+
+
+def score_counterfactuals(ex: Exchange, journal: Journal, cfg: Config, horizon_bars: int = 120,
                           now: float | None = None) -> int:
-    """Simulate vetoed entries with their planned stop / take-profit."""
+    """Paper-trade every signal Claude vetoed (and every signal that lost the ranking) with the
+    SAME exits and fees as a real position, so the reviewer can be judged like-for-like.
+    A paper position stays open until its stop, trailing stop or strategy exit fires (or
+    ``horizon_bars`` pass); it is re-checked once per bar."""
     now = now or time.time()
     tf = TIMEFRAMES[cfg.timeframe]
     n = 0
     for d in journal.rows("""SELECT * FROM decisions WHERE outcome IN ('vetoed','not_selected') AND cf_done=0
-                             AND ts < ?""", (int(now - horizon_bars * tf),)):
+                             AND ts < ? AND COALESCE(cf_checked, 0) < ?""", (int(now - tf), int(now - tf))):
         ctx = json.loads(d["context"] or "{}")
         plan = ctx.get("proposed_trade", {})
         entry, stop, tp = plan.get("entry_price"), plan.get("stop"), plan.get("take_profit")
@@ -188,26 +196,61 @@ def score_counterfactuals(ex: Exchange, journal: Journal, cfg: Config, horizon_b
             journal.x("UPDATE decisions SET cf_done=1 WHERE id=?", (d["id"],))
             continue
         try:
-            bars = ex.candles(d["symbol"], cfg.timeframe, d["ts"], d["ts"] + horizon_bars * tf)
+            candles = closed_only(ex.candles(d["symbol"], cfg.timeframe, d["ts"] - cfg.lookback_bars * tf,
+                                             int(now)), cfg.timeframe, now)
         except Exception as e:
             log.warning("counterfactual fetch failed: %s", e)
             continue
-        r, how = simulate_r(bars, entry, stop, tp)
-        journal.x("UPDATE decisions SET cf_done=1, cf_r=?, cf_exit=? WHERE id=?", (r, how, d["id"]))
+        i0 = max((i for i, c in enumerate(candles) if c.ts + tf <= d["ts"]), default=None)
+        name, params = current_setup(cfg, journal, d["symbol"])
+        strat = build(name, params) if name == d["strategy"] else None
+        res = None if i0 is None else simulate_trade(
+            candles, i0, entry, stop, strat, trailing_mult=cfg.risk.trailing_atr_mult,
+            fee=cfg.risk.fee_rate, tp=tp, max_bars=horizon_bars)
+        if res is None and i0 is not None:
+            journal.x("UPDATE decisions SET cf_checked=? WHERE id=?", (int(now), d["id"]))   # still open
+            continue
+        r, how = res or (0.0, "no_data")
+        journal.x("UPDATE decisions SET cf_done=1, cf_r=?, cf_exit=?, cf_checked=? WHERE id=?",
+                  (r if res else None, how, int(now), d["id"]))
         n += 1
+    gate = calibration(journal)["gate"]
+    if gate["status"] != "collecting" and journal.get("veto_gate_status") != gate["status"]:
+        journal.set("veto_gate_status", gate["status"])
+        journal.event("learning", f"Claude review gate {gate['status'].upper()}: vetoed signals would have made "
+                      f"{gate['vetoed_avg_R']:+.2f}R on average vs {gate['approved_avg_R']:+.2f}R for approved trades",
+                      "info" if gate["status"] == "passed" else "warning")
     return n
 
 
-def simulate_r(bars, entry: float, stop: float, tp: float | None) -> tuple[float, str]:
+def simulate_trade(candles, i0: int, entry: float, stop: float, strat=None, *, trailing_mult: float = 0.0,
+                   fee: float = 0.0, tp: float | None = None, max_bars: int = 120) -> tuple[float, str] | None:
+    """Replay the live exit rules on the bars after ``candles[i0]`` (the signal bar): stop first
+    (a gap fills at the open), then the trailing stop is raised from the bar's high, then the
+    strategy's own exit. R is net of fees on both sides. None = still open."""
     risk = entry - stop
-    if risk <= 0 or not bars:
+    if risk <= 0:
         return 0.0, "invalid"
-    for b in bars:
+    atrs = ind.atr(candles)
+    highest = entry
+
+    def r(px: float) -> float:
+        return round((px * (1 - fee) - entry * (1 + fee)) / risk, 3)
+
+    for i in range(i0 + 1, len(candles)):
+        b = candles[i]
         if b.low <= stop:
-            return -1.0, "stop"
+            return r(min(b.open, stop)), "stop"
         if tp and b.high >= tp:
-            return round((tp - entry) / risk, 3), "take_profit"
-    return round((bars[-1].close - entry) / risk, 3), "horizon"
+            return r(tp), "take_profit"
+        highest = max(highest, b.high)
+        if trailing_mult > 0 and atrs[i]:
+            stop = max(stop, highest - trailing_mult * atrs[i])
+        if strat is not None and strat.evaluate(candles[:i + 1]).action == Action.SELL:
+            return r(b.close), "signal"
+        if i - i0 >= max_bars:
+            return r(b.close), "horizon"
+    return None
 
 
 def calibration(journal: Journal) -> dict:
@@ -217,13 +260,24 @@ def calibration(journal: Journal) -> dict:
                      "WHERE strategy != 'core_trend'")[0]
     ns = journal.rows("SELECT COUNT(*) n, AVG(cf_r) avg_r FROM decisions "
                       "WHERE outcome='not_selected' AND cf_done=1 AND cf_r IS NOT NULL")[0]
+    n_v, n_a = v["n"] or 0, a["n"] or 0
+    if n_v >= VETO_GATE_MIN and n_a >= VETO_GATE_MIN:
+        status = "passed" if (v["avg_r"] or 0) < (a["avg_r"] or 0) else "failed"
+    else:
+        status = "collecting"
     return {
         "not_selected_scored": ns["n"], "not_selected_avg_R_if_taken": round(ns["avg_r"] or 0, 3),
         "vetoed_scored": v["n"], "vetoed_avg_R_if_taken": round(v["avg_r"] or 0, 3),
         "vetoed_that_would_have_won": v["would_win"] or 0,
         "approved_closed": a["n"], "approved_avg_R": round(a["avg_r"] or 0, 3),
         "approved_wins": a["wins"] or 0,
-        "interpretation": "vetoes are helping" if (v["n"] or 0) >= 5 and (v["avg_r"] or 0) < 0
-        else "vetoes are costing money - be less strict" if (v["n"] or 0) >= 5 and (v["avg_r"] or 0) > 0.2
+        "interpretation": "vetoes are helping" if n_v >= 5 and (v["avg_r"] or 0) < 0
+        else "vetoes are costing money - be less strict" if n_v >= 5 and (v["avg_r"] or 0) > 0.2
         else "not enough data yet",
+        # pre-registered test of the reviewer itself; a FAILED gate is a reason to ask the owner
+        # whether the review should become log-only, never an automatic change
+        "gate": {"status": status, "needs": VETO_GATE_MIN, "vetoed_scored": n_v, "approved_closed": n_a,
+                 "vetoed_avg_R": round(v["avg_r"] or 0, 3), "approved_avg_R": round(a["avg_r"] or 0, 3),
+                 "rule": f"after {VETO_GATE_MIN} vetoed and {VETO_GATE_MIN} approved trades, vetoed signals "
+                         "must have done worse than approved ones"},
     }
