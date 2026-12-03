@@ -213,6 +213,13 @@ class NobitexExchange(Exchange):
         asks = sorted((float(p) / f, float(q)) for p, q in d.get("asks", []))
         return OrderBook(bids=bids, asks=asks)
 
+    # Level-1 taker fees (no account fee endpoint is used): Toman markets 0.25% (seen on a real
+    # USDT/TMN fill 2026-12-03), USDT markets 0.13%.
+    TAKER_FEES = {"TMN": 0.0025, "USDT": 0.0013}
+
+    def taker_fee_rate(self, symbol: str) -> float | None:
+        return next((f for q, f in self.TAKER_FEES.items() if symbol.endswith(q)), None)
+
     # --------------------------------------------------------------- account
     def balances(self) -> dict[str, Balance]:
         d = self._request("POST", "/users/wallets/list", body={"type": "spot", "includeDepositAddresses": False},

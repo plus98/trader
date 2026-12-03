@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
-# One command for the live agent:   scripts/agent.sh status | start | stop | restart | cost [days]
+# One command for the live agents:
+#   scripts/agent.sh [nobitex] status | start | stop | restart | cost [days]
+# Without "nobitex" it controls the Wallex agent.
 cd "$(dirname "$0")/.." || exit 1
-SESSION=tradebot
+SESSION=tradebot CONFIG=config.yaml JOURNAL=data/live/journal.db
+if [ "$1" = "nobitex" ]; then
+  SESSION=tradebot-nobitex CONFIG=config.nobitex.yaml JOURNAL=data/nobitex/live/journal.db
+  shift
+fi
+export JOURNAL
 
 running() { tmux has-session -t "$SESSION" 2>/dev/null; }
 
 status() {
   if running; then echo "process : running (tmux session '$SESSION')"; else echo "process : STOPPED"; fi
   .venv/bin/python - <<'EOF'
-import json, sqlite3, time
+import json, os, sqlite3, time
 try:
-    c = sqlite3.connect("file:data/live/journal.db?mode=ro", uri=True)
+    c = sqlite3.connect(f"file:{os.environ['JOURNAL']}?mode=ro", uri=True)
     s = json.loads(c.execute("SELECT value FROM kv WHERE key='status'").fetchone()[0])
 except Exception as e:
     print("journal : unreadable", e); raise SystemExit
 age = int(time.time() - s.get("ts", 0))
-print("heartbeat:", f"{age}s ago - {'OK, working' if age < 180 else 'NOT updating (check data/logs/live-config.log)'}")
+print("heartbeat:", f"{age}s ago - {'OK, working' if age < 180 else 'NOT updating (check data/logs/)'}")
 print("account :", f"{s.get('equity', 0):,.2f} {s.get('quote', '')}", "| new entries PAUSED (kill switch)" if s.get("killed") else "")
 day = int(time.time()) - 86400
 n, usd = c.execute("SELECT COUNT(*), COALESCE(SUM(api_equivalent_usd),0) FROM llm_calls WHERE ts>=?", (day,)).fetchone()
@@ -27,9 +34,10 @@ EOF
 
 case "$1" in
   status|"") status ;;
-  start)   if running; then echo "already running"; else tmux new -d -s "$SESSION" scripts/run_live.sh && echo "started"; fi ;;
+  start)   if running; then echo "already running"; else tmux new -d -s "$SESSION" "CONFIG=$CONFIG scripts/run_live.sh" && echo "started"; fi ;;
   stop)    if running; then tmux kill-session -t "$SESSION" && echo "stopped"; else echo "was not running"; fi ;;
-  restart) "$0" stop; sleep 2; "$0" start ;;
-  cost)    .venv/bin/tradebot llm-cost --mode live --days "${2:-7}" ;;
-  *) echo "usage: scripts/agent.sh status | start | stop | restart | cost [days]"; exit 1 ;;
+  restart) if running; then tmux kill-session -t "$SESSION"; sleep 2; fi
+           tmux new -d -s "$SESSION" "CONFIG=$CONFIG scripts/run_live.sh" && echo "restarted" ;;
+  cost)    .venv/bin/tradebot -c "$CONFIG" llm-cost --mode live --days "${2:-7}" ;;
+  *) echo "usage: scripts/agent.sh [nobitex] status | start | stop | restart | cost [days]"; exit 1 ;;
 esac

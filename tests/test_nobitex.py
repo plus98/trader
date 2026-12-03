@@ -121,3 +121,9 @@ def test_orderbook_falls_back_to_all_markets_when_single_book_is_blocked():
         return public(req)
     ob = venue(h).orderbook("USDTTMN")
     assert ob.best_bid == pytest.approx(296_501) and ob.best_ask == pytest.approx(297_027)
+
+
+def test_taker_fee_by_quote():
+    from tradebot.exchange.nobitex import NobitexExchange
+    ex = NobitexExchange(api_key="", private_key="")
+    assert ex.taker_fee_rate("USDTTMN") == 0.0025 and ex.taker_fee_rate("BTCUSDT") == 0.0013
