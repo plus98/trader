@@ -26,6 +26,7 @@ backtest is biased upward (dead coins are missing).
 | 2026-12-02 | Gap rebound: buy when Wallex is 2% cheaper than usual vs Binance | 40 trades, 15 days, avg >= 0.3%, t >= 2 | |
 | 2026-12-04 | Claude's veto: vetoed signals paper-traded with live exits and fees | 30 vetoed + 30 approved; vetoed must do worse | a failed gate is reported, never auto-applied |
 | 2026-12-04 | Event blocks (Binance monitoring tag, delisting, new listing, manual unlock/hack) | enforced on both agents since 2026-12-04 (owner approved); block-only | |
+| 2026-12-04 | Lead-lag: buy on Nobitex 2 s after Binance jumps >= 1% in 60 s while Nobitex lagged; sell at the bid 15 min later (seconds-level recorder, real bid/ask) | 40 trades, 10 days, day-avg >= 0.3%, t >= 2, positive without the 3 best coins | separate keyless process; minute-data pre-study suggested it only works within seconds |
 | 2026-12-04 | Alt breadth (share of followed coins above their 50-day average) | recorded with every entry decision; review after ~30 real trades | own backtest: breakouts +6.4%/trade when breadth < 50%, -3.3% when >= 50% (7 variants tried, no outside support) |
 
 ## Rejected

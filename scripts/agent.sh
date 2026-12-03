@@ -1,11 +1,17 @@
 #!/usr/bin/env bash
 # One command for the live agents:
 #   scripts/agent.sh [nobitex] status | start | stop | restart | cost [days]
+#   scripts/agent.sh leadlag  status | start | stop | restart      (paper-only Binance->Nobitex recorder)
 # Without "nobitex" it controls the Wallex agent.
 cd "$(dirname "$0")/.." || exit 1
 SESSION=tradebot CONFIG=config.yaml JOURNAL=data/live/journal.db
 if [ "$1" = "nobitex" ]; then
   SESSION=tradebot-nobitex CONFIG=config.nobitex.yaml JOURNAL=data/nobitex/live/journal.db
+  shift
+fi
+RUNNER="CONFIG=$CONFIG scripts/run_live.sh"
+if [ "$1" = "leadlag" ]; then
+  SESSION=tradebot-leadlag RUNNER=scripts/run_leadlag.sh LEADLAG=1
   shift
 fi
 export JOURNAL
@@ -14,6 +20,7 @@ running() { tmux has-session -t "$SESSION" 2>/dev/null; }
 
 status() {
   if running; then echo "process : running (tmux session '$SESSION')"; else echo "process : STOPPED"; fi
+  if [ -n "$LEADLAG" ]; then .venv/bin/python -m tradebot.leadlag --score; return; fi
   .venv/bin/python - <<'EOF'
 import json, os, sqlite3, time
 try:
@@ -34,10 +41,10 @@ EOF
 
 case "$1" in
   status|"") status ;;
-  start)   if running; then echo "already running"; else tmux new -d -s "$SESSION" "CONFIG=$CONFIG scripts/run_live.sh" && echo "started"; fi ;;
+  start)   if running; then echo "already running"; else tmux new -d -s "$SESSION" "$RUNNER" && echo "started"; fi ;;
   stop)    if running; then tmux kill-session -t "$SESSION" && echo "stopped"; else echo "was not running"; fi ;;
   restart) if running; then tmux kill-session -t "$SESSION"; sleep 2; fi
-           tmux new -d -s "$SESSION" "CONFIG=$CONFIG scripts/run_live.sh" && echo "restarted" ;;
+           tmux new -d -s "$SESSION" "$RUNNER" && echo "restarted" ;;
   cost)    .venv/bin/tradebot -c "$CONFIG" llm-cost --mode live --days "${2:-7}" ;;
   *) echo "usage: scripts/agent.sh [nobitex] status | start | stop | restart | cost [days]"; exit 1 ;;
 esac

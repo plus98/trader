@@ -138,7 +138,8 @@ def snapshot(j: Journal, shared: Journal | None = None, max_calls: int = 6) -> d
         "universe": j.get("universe"),
         "rates": rates_view(shared, max_calls),
         "context": shared.get("context_feeds") if shared else None,
-        "experiments": [x for x in (j.get("experiment_crash_rebound"), j.get("experiment_gap_rebound")) if x],
+        "experiments": [x for x in (j.get("experiment_crash_rebound"), j.get("experiment_gap_rebound"),
+                                    _leadlag_score()) if x],
         "llm_today": usage,
         "llm_recent": j.rows("SELECT * FROM llm_calls ORDER BY id DESC LIMIT 20"),
         "equity": [[r["ts"], r["equity"]] for r in eq],
@@ -179,6 +180,15 @@ APP_DIR = Path(__file__).parent / "app"          # built Persian UI (see ui/ in 
 _TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css",
           ".woff2": "font/woff2", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon",
           ".json": "application/json"}
+
+
+def _leadlag_score() -> dict | None:
+    """Scoreboard of the separate lead-lag recorder, if it has ever run (read-only)."""
+    try:
+        from ..leadlag import scoreboard
+        return scoreboard("data/leadlag.db")
+    except Exception:
+        return None
 
 
 def default_agents(journal: Journal, name: str = "wallex") -> list[Agent]:

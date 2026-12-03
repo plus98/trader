@@ -119,6 +119,21 @@ only stop or close trades, never open one. `derivlog.enabled` saves funding, ope
 long/short and taker ratios (Binance keeps only 30 days) for later research; nothing trades on it.
 Every idea tried so far, including the failures, is listed in `docs/RESEARCH_LOG.md`.
 
+## Lead-lag recorder (paper only)
+
+```bash
+scripts/agent.sh leadlag start | stop | restart
+scripts/agent.sh leadlag status        # triggers seen, paper trades, result by exit time, gate
+```
+A separate program (`python -m tradebot.leadlag`, needs `pip install websockets`) that tests one
+idea: Nobitex follows Binance late, so buy on Nobitex right after a Binance jump. It reads Binance's
+public price stream and Nobitex's public order-book stream (about 30 markets), runs with an empty
+environment (no API keys, cannot place orders) and paper-trades one rule fixed in advance: Binance
+up >= 1% within 60 s while Nobitex moved at most half as much; buy at the Nobitex ask 2 s later;
+sell at the bid after 15 min; fees both ways. Gate: 40 trades on 10 days, day-average >= +0.3%,
+t >= 2, still positive without the three best coins. Every trigger is saved to `data/leadlag.db`
+with its price path, and the scoreboard appears with the other experiments on `/advanced`.
+
 ## Dashboard (Persian)
 
 `http://127.0.0.1:8765/` is a simple right-to-left Persian page built with
