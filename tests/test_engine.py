@@ -218,3 +218,79 @@ def test_event_block_enforced_blocks_entry_and_closes_position(tmp_path, venue, 
     e.tick()
     assert not e.journal.positions()
     assert e.journal.rows("SELECT exit_reason FROM closed_trades")[0]["exit_reason"] == "event: delisting"
+
+
+class _FlakyStatus:
+    """An exchange that fills the order but cannot be asked about it (Nobitex, 2026-12-04)."""
+
+    def __init__(self, fail_times, filled=0.5, wallet=True):
+        self.fail_times, self.filled, self.wallet = fail_times, filled, wallet
+        self.calls = self.cancels = 0
+        self.held = 1.0
+
+    def balances(self):
+        from tradebot.exchange import ExchangeError
+        from tradebot.models import Balance
+        if not self.wallet:
+            raise ExchangeError("balances down")
+        return {"BTC": Balance("BTC", self.held)}
+
+    def place_limit_order(self, symbol, side, qty, price, cid):
+        from tradebot.models import Order
+        self.held += self.filled                      # the order fills at once on the exchange...
+        self.order = Order(cid, symbol, side, "LIMIT", price, qty)
+        return self.order                             # ...but the reply still says "active"
+
+    def get_order(self, cid):
+        import dataclasses
+        from tradebot.exchange import ExchangeError
+        self.calls += 1
+        if self.calls <= self.fail_times:
+            raise ExchangeError("No Order matches the given query.", 404)
+        return dataclasses.replace(self.order, executed_qty=self.filled, executed_quote=self.filled * 100.0,
+                                   active=False, status="DONE")
+
+    def cancel_order(self, cid):
+        self.cancels += 1
+
+
+def _exec(tmp_path, venue, monkeypatch, ex):
+    from tradebot.models import Side
+    e = make_engine(tmp_path, venue, FakeLLM([]))
+    e.ex, e.live = ex, True
+    e.cfg.execution.fill_timeout_seconds = 5
+    clock = [1_000_000.0]
+    monkeypatch.setattr("tradebot.engine.time.time", lambda: clock[0])
+    monkeypatch.setattr("tradebot.engine.time.sleep", lambda s: clock.__setitem__(0, clock[0] + s))
+    return e, lambda: e._execute("BTCTMN", Side.BUY, 0.5, venue.orderbook("BTCTMN"))
+
+
+def test_failed_status_lookup_does_not_lose_a_filled_order(tmp_path, venue, monkeypatch):
+    # one failed lookup, then the exchange answers: the fill is reported normally
+    ex = _FlakyStatus(fail_times=1)
+    _, run = _exec(tmp_path, venue, monkeypatch, ex)
+    order = run()
+    assert order.executed_qty == 0.5 and order.status == "DONE" and ex.cancels == 0
+
+
+def test_fill_is_read_from_the_wallet_when_status_never_answers(tmp_path, venue, monkeypatch):
+    ex = _FlakyStatus(fail_times=10**6, filled=0.4)           # partial fill, status never readable
+    e, run = _exec(tmp_path, venue, monkeypatch, ex)
+    order = run()
+    assert abs(order.executed_qty - 0.4) < 1e-12 and not order.active and order.status == "FROM_WALLET"
+    assert abs(order.avg_price - venue.orderbook("BTCTMN").best_ask) < 1e-6 and ex.cancels == 1
+    assert any("read from the wallet" in r["message"] for r in e.journal.rows("SELECT message FROM events"))
+    # nothing moved in the wallet: reported as not filled, not as an error
+    ex2 = _FlakyStatus(fail_times=10**6, filled=0.0)
+    _, run2 = _exec(tmp_path / "b", venue, monkeypatch, ex2)
+    assert run2().executed_qty == 0.0
+
+
+def test_unknown_order_result_is_a_loud_error(tmp_path, venue, monkeypatch):
+    from tradebot.exchange import ExchangeError
+    ex = _FlakyStatus(fail_times=10**6, wallet=False)
+    e, run = _exec(tmp_path, venue, monkeypatch, ex)
+    with pytest.raises(ExchangeError, match="result unknown"):
+        run()
+    assert any(r["level"] == "error" and "untracked" in r["message"]
+               for r in e.journal.rows("SELECT level, message FROM events"))

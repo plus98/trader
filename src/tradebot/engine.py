@@ -12,6 +12,7 @@ optimisation. Everything is written to the journal, which the dashboard reads.
 """
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -734,16 +735,58 @@ class Engine:
             raise ExchangeError(f"{symbol}: empty order book")
         limit = ref * (1 + slip) if side == Side.BUY else ref * (1 - slip)
         cid = f"TB{uuid.uuid4().hex[:18].upper()}"  # Wallex allows only A-Z, 0-9 and _
+        base = self.data_ex.market(symbol).base
+        before = self._wallet_total(base) if self.live else None
         order = self.ex.place_limit_order(symbol, side, qty, limit, cid)
         deadline = time.time() + self.cfg.execution.fill_timeout_seconds
         while order.active and time.time() < deadline:
             time.sleep(2)
-            order = self.ex.get_order(cid)
+            order = self._order_state(cid) or order
         if order.active:
             self.ex.cancel_order(cid)
             time.sleep(1)
-            order = self.ex.get_order(cid)
+            for attempt in range(4):
+                fresh = self._order_state(cid)
+                if fresh is not None:
+                    return fresh
+                if attempt < 3:
+                    time.sleep(3)
+            order = self._order_from_wallet(order, side, ref, base, before)
         return order
+
+    def _order_state(self, cid: str):
+        """The order as the exchange reports it, or None if the lookup failed. A placed order
+        must never be lost because one status call failed (Nobitex answered 404 for an order
+        that had just filled, 2026-12-04)."""
+        try:
+            return self.ex.get_order(cid)
+        except ExchangeError as e:
+            log.warning("order %s: status lookup failed: %s", cid, e)
+            return None
+
+    def _wallet_total(self, asset: str) -> float | None:
+        try:
+            b = self.ex.balances().get(asset)
+            return b.total if b else 0.0
+        except ExchangeError:
+            return None
+
+    def _order_from_wallet(self, order, side: Side, ref: float, base: str, before: float | None):
+        """Last resort when the exchange will not tell us what happened to an order: read the
+        fill from the change in the wallet, so the position is tracked and gets its stop."""
+        after = self._wallet_total(base) if before is not None else None
+        if after is None:
+            self.journal.event("execution", f"{order.symbol}: order {order.client_id} was placed but its result "
+                                            f"cannot be read; check the wallet for an untracked holding", "error")
+            raise ExchangeError(f"{order.symbol}: order {order.client_id} placed, result unknown")
+        moved = (after - before) if side == Side.BUY else (before - after)
+        done = min(max(moved, 0.0), order.quantity)
+        if done < order.quantity * 1e-6:
+            done = 0.0
+        self.journal.event("execution", f"{order.symbol}: order status unavailable; fill of {done:g} {base} read from "
+                                        f"the wallet (price estimated at {ref:,.6g})", "warning")
+        return dataclasses.replace(order, executed_qty=done, executed_quote=done * ref, active=False,
+                                   status="FROM_WALLET")
 
     def _enter(self, symbol: str, size, book: OrderBook, strategy: str, decision_id: int, why: str):
         m = self.data_ex.market(symbol)
