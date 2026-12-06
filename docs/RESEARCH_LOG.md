@@ -52,6 +52,14 @@ backtest is biased upward (dead coins are missing).
 | 2026-12-04 | Skip coins in the top third of 30-day variance | fails: return falls 46.8% -> 31.8%/yr; those coins made the big bull-market gains |
 | 2026-12-04 | Skip coins in the top third of upside variance | fails the same way (28.8%/yr) |
 | 2026-12-04 | Skip coins with both a big run-up and a big drawdown in the last quarter | no gain in the second half, slightly lower return (45.0% vs 46.8%) |
+| 2026-12-06 | Short breakouts (mirror of the live rule) on Tabdeal's futures-style market, 94 coins, 2020-2026, 0.10% fee + measured spread, 10%/yr holding charge assumed | fails: average R -0.03 / +0.04 by half, -0.01 without the 5 best coins; short-only return about 0%/yr. Long + short beats long-only in the second half only (42% vs 28%/yr), not the first (68% vs 74%). Shorts earn in 2022 and 2026 and lose in every rising year |
+| 2026-12-06 | Core BTC + gold as long/short instead of long/cash (Tabdeal costs) | fails: at a 10%/yr holding charge +25.0%/yr, Sharpe 0.91 vs long/cash on spot +27.6%, Sharpe 1.26. Shorting gold loses outright; shorting BTC adds return in falling years and gives it back in rising ones |
+| 2026-12-06 | Oil, silver, copper, natural gas as extra trend assets (100-day average, long/cash, 2010-2026, front-month futures not adjusted for rolls) | fails: the trend rule loses on all four (-2% to -18%/yr at a 10% holding charge) and lowers the core's Sharpe in both halves (1.06 -> 0.91) |
+| 2026-12-06 | Move the long-only breakout book to Tabdeal for lower costs | not adopted: +48.5% -> +54.5%/yr if Tabdeal charges nothing to hold a position, but the gain is gone at a 10%/yr holding charge and the charge is undocumented. For the core, which holds for months, any holding charge is a pure loss against spot |
 
-Count so far: about 45 distinct variants tried, 5 adopted. Scripts for the 2026-12-03/04 tests are
+Leverage on the core (same test, no pass rule): 2x roughly doubles both return and drawdown
+(+56%/yr, -42% drawdown, worst day -13.5% with no holding charge; +43%/yr at a 10% charge). The
+ratio of return to risk does not change.
+
+Count so far: about 54 distinct variants tried, 5 adopted. Scripts for the 2026-12-03/04 tests are
 kept outside the repository; the literature survey behind them is summarised in the agent's notes.
